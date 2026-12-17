@@ -139,7 +139,6 @@ class _FakeWebViewWidget extends PlatformWebViewWidget {
 
 const appId = 'app_1';
 const posKey = 'affiliateo_chat_pos_$appId';
-final openedKey = chatOpenedKey(appId);
 final seenKey = chatSeenKey(appId);
 final token = 'lct_${'A' * 43}';
 final otherToken = 'lct_${'B' * 43}';
@@ -358,7 +357,7 @@ void main() {
       expect(named('Need help?'), findsOneWidget);
       Affiliateo.setChatBubbleLabel('');
       await tester.pump();
-      expect(tester.getSize(named('Chat')), const Size(56, 56));
+      expect(named('Habla con nosotros'), findsOneWidget);
       Affiliateo.setChatBubbleLabel(null);
       await tester.pump();
       expect(named('Habla con nosotros'), findsOneWidget);
@@ -399,36 +398,27 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    openTest('leave for good when the chat is first opened, also after a sign-out', (tester) async {
+    openTest('stay once the chat was opened, also after a sign-out', (tester) async {
       chat.debugAnswer(bubble: words);
       await settle(tester);
-      expect(await remembered(openedKey), isNull);
       await openBubble(tester, 'Chat with us');
-      expect(await remembered(openedKey), isTrue);
       await closeChat(tester);
-      expect(tester.getSize(bubble), const Size(56, 56));
+      expect(named('Chat with us'), findsOneWidget);
       Affiliateo.setChatBubbleLabel('Need help?');
       await tester.pump();
-      expect(named('Need help?'), findsNothing);
+      expect(named('Need help?'), findsOneWidget);
+      Affiliateo.setChatBubbleLabel(null);
       await chat.forget();
       await settle(tester);
-      expect(bubble, findsOneWidget);
-      expect(await remembered(openedKey), isTrue);
+      expect(named('Chat with us'), findsOneWidget);
     });
 
-    openTest('never on a phone that opened the chat before', (tester) async {
+    // Also on a phone where 4.20.0 noted that the chat was opened.
+    openTest('show on a phone that opened the chat before and holds a thread\'s key', (tester) async {
       chat.debugAnswer(bubble: words);
       await settle(tester);
-      expect(bubble, findsOneWidget);
-      expect(named('Chat with us'), findsNothing);
-    }, stored: {chatOpenedKey(appId): true});
-
-    openTest('nor on one that holds a thread\'s key', (tester) async {
-      chat.debugAnswer(bubble: words);
-      await settle(tester);
-      expect(named('Chat with us'), findsNothing);
-      expect(await remembered(openedKey), isTrue);
-    }, thread: token);
+      expect(named('Chat with us'), findsOneWidget);
+    }, stored: {'affiliateo_chat_opened_$appId': true}, thread: token);
   });
 
   group('the pill\'s place', () {
@@ -458,11 +448,10 @@ void main() {
       final saved = jsonDecode(await remembered(posKey) as String) as Map<String, dynamic>;
       expect(saved['x'], closeTo(800 - 8 - 56, 0.01));
       expect(saved['y'], closeTo(600 - bottom, 0.01));
-      // Once it is the circle, it is that same circle.
+      // And it is there again once the chat was opened and closed.
       await openBubble(tester, 'Chat with us');
       await closeChat(tester);
-      expect(tester.getTopLeft(bubble).dx, closeTo(8, 0.01));
-      expect(tester.getSize(bubble), const Size(56, 56));
+      expect(tester.getTopLeft(pill).dx, closeTo(8, 0.01));
     });
 
     openTest('it turns less than the circle, in the wiggle and in hide mode, and the X sits on its end', (tester) async {

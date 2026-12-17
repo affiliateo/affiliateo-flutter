@@ -17,8 +17,7 @@ void main() {
       'label': ' Chat  with us ',
       'labels': {'es': 'Habla con nosotros', 'DE': 'Schreib uns', 'fr': '  ', 'it': 7},
     });
-    String said(ChatBubbleConfig bubble, String language, {bool opened = false}) =>
-        bubbleLabel(bubble, language, opened: opened);
+    String said(ChatBubbleConfig bubble, String language) => bubbleLabel(bubble, language);
 
     test('the owner\'s words are read, and none from an older server', () {
       expect(bubble.label, 'Chat with us');
@@ -44,10 +43,10 @@ void main() {
       expect(said(bubble, 'sv'), 'Chat with us');
     });
 
-    test('the app\'s own win: some, none, or the dashboard\'s', () {
+    test('the app\'s own win, and an empty one follows the dashboard', () {
       expect(said(applyChatLook(bubble, const ChatLook(label: 'Need help?')), 'es'), 'Need help?');
-      expect(said(applyChatLook(bubble, const ChatLook(label: '')), 'es'), '');
-      expect(said(applyChatLook(bubble, const ChatLook(label: '   ')), 'es'), '');
+      expect(said(applyChatLook(bubble, const ChatLook(label: '')), 'es'), 'Habla con nosotros');
+      expect(said(applyChatLook(bubble, const ChatLook(label: '   ')), 'es'), 'Habla con nosotros');
       expect(said(applyChatLook(bubble, const ChatLook()), 'es'), 'Habla con nosotros');
       // Also with nothing in the dashboard.
       expect(said(applyChatLook(const ChatBubbleConfig(), const ChatLook(label: 'Hi')), 'en'), 'Hi');
@@ -61,12 +60,6 @@ void main() {
       expect(bubbleLabelText('a' * 30), 'a' * 24);
       expect(bubbleLabelText('\u{1F600}' * 30), '\u{1F600}' * 24);
       expect(bubbleLabelText('${'a' * 23} bc'), 'a' * 23);
-    });
-
-    test('none once the chat was opened on this phone', () {
-      expect(said(bubble, 'es', opened: true), '');
-      expect(said(applyChatLook(bubble, const ChatLook(label: 'Need help?')), 'es', opened: true), '');
-      expect(chatOpenedKey('app_1'), 'affiliateo_chat_opened_app_1');
     });
 
     test('only Arabic has the icon on the right', () {
@@ -134,54 +127,20 @@ void main() {
     });
   });
 
-  group('the gaps around the red number and the green dot', () {
-    Path circle(double size) => Path()..addOval(Rect.fromLTWH(0, 0, size, size));
-
-    test('the badges are smaller by the old ring on each side, in the middle of the same places', () {
-      for (final size in [40.0, 48.0, 56.0, 64.0, 80.0]) {
-        final m = BadgeMetrics(size);
-        final b = BubbleBadges(Size.square(size), number: 6, online: true);
-        expect(b.dotGap, Rect.fromLTWH(-m.dotOffset, -m.dotOffset, m.dot, m.dot));
-        expect(b.dot, b.dotGap!.deflate(m.border));
-        expect(b.numberGap!.height, m.pillHeight);
-        expect(b.numberGap!.top, -m.pillOffset);
-        expect(b.numberGap!.right, closeTo(size + m.pillOffset, 1e-6));
-        expect(b.numberPill!.height, closeTo(m.pillHeight - 2 * m.border, 1e-6));
-        expect(b.numberPill!.center.dx, closeTo(b.numberGap!.center.dx, 1e-6));
-      }
-    });
-
-    test('the bubble is cut out there, so the app behind shows through', () {
-      final b = BubbleBadges(const Size.square(56), number: 8, online: true);
-      final cut = b.cut(circle(56));
-      expect(cut.contains(const Offset(28, 28)), isTrue);
-      // Between the gap's edge and the red pill, and the green dot: no bubble and no badge.
-      const besideNumber = Offset(38.7, 6);
-      const besideDot = Offset(13, 6);
-      for (final at in [besideNumber, besideDot]) {
-        expect(circle(56).contains(at), isTrue, reason: '$at');
-        expect(cut.contains(at), isFalse, reason: '$at');
-      }
-      expect(b.numberGap!.contains(besideNumber), isTrue);
-      expect(b.numberPill!.contains(besideNumber), isFalse);
-      expect((besideDot - b.dot!.center).distance, greaterThan(b.dot!.width / 2));
-    });
-
-    test('no badge, no gap', () {
-      final b = BubbleBadges(const Size.square(56), number: null, online: false);
-      expect([b.numberGap, b.numberPill, b.dotGap, b.dot], everyElement(isNull));
-      expect(b.cut(circle(56)).contains(const Offset(38.7, 6)), isTrue);
-      final dotOnly = BubbleBadges(const Size.square(56), number: null, online: true).cut(circle(56));
-      expect(dotOnly.contains(const Offset(13, 6)), isFalse);
-      expect(dotOnly.contains(const Offset(38.7, 6)), isTrue);
-    });
-
-    test('on a pill they sit at its own corners', () {
-      final b = BubbleBadges(const Size(262, 56), number: 8, online: true);
-      expect(b.dotGap!.topLeft, const Offset(-2, -2));
-      expect(b.numberGap!.right, 266);
-      expect(b.numberGap!.top, -4);
-    });
+  test('the red number and the green dot sit right on the bubble, with no ring', () {
+    for (final size in [40.0, 48.0, 56.0, 64.0, 80.0]) {
+      final m = BadgeMetrics(size);
+      final b = BubbleBadges(Size.square(size), number: 6, online: true);
+      expect(b.dot, Rect.fromLTWH(-m.dotOffset, -m.dotOffset, m.dot, m.dot));
+      expect(b.numberPill!.height, m.pillHeight);
+      expect(b.numberPill!.top, -m.pillOffset);
+      expect(b.numberPill!.right, closeTo(size + m.pillOffset, 1e-6));
+      expect(b.numberPill!.width, m.pillHeight);
+    }
+    // On a pill the number is at its far end.
+    final pill = BubbleBadges(const Size(160, 56), number: 30, online: false);
+    expect(pill.numberPill!.right, closeTo(164, 1e-6));
+    expect(pill.dot, isNull);
   });
 
   group('the page loaded ahead', () {

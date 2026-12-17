@@ -11,7 +11,7 @@ dependencies:
   affiliateo:
     git:
       url: https://github.com/affiliateo/affiliateo-flutter
-      ref: 4.20.0
+      ref: 4.21.0
 ```
 
 Then run `flutter pub get`.
@@ -438,8 +438,9 @@ MaterialApp(
 
 Tap the bubble to open the chat; press and move it to drag it, and it remembers
 where it was left. It shows the red unread number, and a green dot while
-someone on your team is online, also beside the number; the bubble is cut out
-around both, so your app shows through the gap (4.20.0). Switching the chat off
+someone on your team is online, also beside the number; both sit right on the
+bubble's edge with no ring around them, and are glass when it is (4.21.0).
+Switching the chat off
 in your dashboard, or someone on your team going online or offline, reaches it
 at once while the app is open. Nothing shows until you place `AffiliateoChat`
 or call `openChat()` (an app should not grow a feature its store reviewer never
@@ -493,15 +494,14 @@ It only wiggles while the bubble is on screen, the chat is closed and the app
 is in front, never while it is being dragged, and never on a phone with
 Reduce Motion on (Android: "Remove animations").
 
-**Words on the bubble (4.20.0).** Until a person opens the chat for the first
-time on their phone, the bubble can say something beside its icon, like "Chat
-with us". Once they have opened it, it is the round bubble for good. You write
-the words in the Live Chat settings of your dashboard, also per language. Or
-set your own in code, up to 24 characters, so pass your app's own translation:
+**Words on the bubble (4.20.0).** The bubble says something beside its
+icon, all the time (4.21.0): "Chat with us" in the person's language. Change
+the words in the Live Chat settings of your dashboard, for each language too.
+Or set your own in code, up to 24 characters, so pass your app's own
+translation:
 
 ```dart
 Affiliateo.setChatBubbleLabel('Need help?');
-Affiliateo.setChatBubbleLabel('');    // no words: always the round bubble
 Affiliateo.setChatBubbleLabel(null);  // back to the dashboard's
 ```
 

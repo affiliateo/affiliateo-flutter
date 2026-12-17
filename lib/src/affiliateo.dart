@@ -1185,11 +1185,11 @@ class Affiliateo with WidgetsBindingObserver {
 
   /// The words on the chat bubble (4.20.0), over the ones in your dashboard:
   /// "Need help?" beside the chat icon, up to 24 characters, in your app's
-  /// own language. An empty text is no words (the round bubble), null hands
-  /// it back to the dashboard. Call it at any time; the bubble follows.
+  /// own language. Null or an empty text hands it back to the dashboard, which
+  /// says "Chat with us" in the person's language until you write your own
+  /// there. Call it at any time; the bubble follows.
   ///
-  /// The words show until the person first opens the chat on this phone, then
-  /// the bubble is round for good, whatever you set here.
+  /// The words are always on the bubble (4.21.0).
   ///
   /// ```dart
   /// Affiliateo.setChatBubbleLabel('Need help?');

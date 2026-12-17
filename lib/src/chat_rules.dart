@@ -222,9 +222,9 @@ bool bubbleHiddenByUser({required bool remembered, required bool read, required 
 
 // ── Words on the bubble (4.20.0): the same rules in every Affiliateo SDK ──
 //
-// "Chat with us" beside the icon until the chat is first opened on this
-// phone, then the bubble is the circle it always was, for good. With words it
-// is a pill as tall as the circle.
+// "Chat with us" beside the icon, always (4.21.0; until then they went once the
+// chat was first opened on the phone). With words it is a pill as tall as the
+// circle.
 
 /// The most characters of the words the bubble shows.
 const int bubbleLabelMax = 24;
@@ -239,22 +239,16 @@ String bubbleLabelText(Object? value) {
   return characters.length <= bubbleLabelMax ? line : String.fromCharCodes(characters.take(bubbleLabelMax)).trim();
 }
 
-/// The words on the bubble, '' for none (the circle): the app's own (already
-/// over the dashboard's, [applyChatLook]), else the owner's in the phone's
-/// language, else the owner's. None once the chat was [opened] on this phone
-/// (a phone that holds a thread's key has opened it).
-String bubbleLabel(ChatBubbleConfig bubble, String? language, {required bool opened}) {
-  if (opened) return '';
+/// The words on the bubble: the app's own (already over the dashboard's,
+/// [applyChatLook]), else the owner's in the phone's language, else the
+/// owner's. '' (the circle) only from a server from before the words.
+String bubbleLabel(ChatBubbleConfig bubble, String? language) {
   final own = bubbleLabelText(bubble.labels[_languageCode(language)]);
   return own.isNotEmpty ? own : bubbleLabelText(bubble.label);
 }
 
 /// Whether the phone's language puts the icon on the right of the words.
 bool labelReadsRight(String? language) => _languageCode(language) == 'ar';
-
-/// Where the phone remembers that the chat was opened on it, next to the
-/// bubble's dragged place.
-String chatOpenedKey(String appId) => 'affiliateo_chat_opened_$appId';
 
 /// The pill for a circle of [size] points: the icon's box, the room before
 /// it, between it and the words and after them, and the words' size (16 at 56).
@@ -649,7 +643,7 @@ class ChatLook {
   /// dashboard's.
   final int? wiggleSeconds;
 
-  /// The words on the bubble (4.20.0, setChatBubbleLabel): '' for none; null,
+  /// The words on the bubble (4.20.0, setChatBubbleLabel); null or empty,
   /// the dashboard's.
   final String? label;
 
@@ -692,7 +686,7 @@ ChatBubbleConfig applyChatLook(ChatBubbleConfig bubble, ChatLook look) {
     size: size,
     sizePhone: size,
     wiggleSeconds: wiggleOverride(look.wiggleSeconds),
-    label: look.label == null ? null : bubbleLabelText(look.label),
+    label: bubbleLabelText(look.label).isEmpty ? null : bubbleLabelText(look.label),
   );
 }
 
@@ -727,18 +721,16 @@ bool bubbleShowsOn(ChatPageMode mode, List<String> rules, String? place) {
 
 /// The red number and the green dot for a circle of [size] points, scaled
 /// from the 56-point bubble's (the website's badgeMetrics; the same numbers).
-/// These are their OUTER shapes. Since 4.20.0 there is no white ring in the
-/// last [border] points: the bubble is cut out there and the app behind shows
-/// through, with the badge itself drawn smaller by [border] on each side.
+/// Each sits right on the bubble's round edge, with no ring and no gap around
+/// it (4.21.0).
 class BadgeMetrics {
   BadgeMetrics(double size)
-      : pillHeight = (20 * size / 56).roundToDouble(),
-        pillFont = (11 * size / 56 * 2).round() / 2,
-        pillPadding = (5 * size / 56).roundToDouble(),
+      : pillHeight = (24 * size / 56).roundToDouble(),
+        pillFont = (14 * size / 56 * 2).round() / 2,
+        pillPadding = (7 * size / 56).roundToDouble(),
         pillOffset = (4 * size / 56).roundToDouble(),
-        dot = (16 * size / 56).roundToDouble(),
-        dotOffset = (2 * size / 56).roundToDouble(),
-        border = size / 56 < 1 ? 1.5 : 2;
+        dot = (18 * size / 56).roundToDouble(),
+        dotOffset = (size / 56).roundToDouble();
 
   final double pillHeight;
   final double pillFont;
@@ -746,7 +738,6 @@ class BadgeMetrics {
   final double pillOffset;
   final double dot;
   final double dotOffset;
-  final double border;
 }
 
 /// The red number on the bubble: up to 9, then "9+"; null for none.

@@ -1,5 +1,12 @@
 name: affiliateo
 description: Mobile affiliate attribution, session tracking and Live Chat for Flutter apps.
+# 4.21.0: the words stay on the chat bubble: "Chat with us", in the person's
+#   language or in the owner's own words, also once the chat was opened.
+#   4.20.0 took them off then, and the bubble was a plain circle again.
+#   setChatBubbleLabel('') follows the dashboard, as null does: there is no
+#   bubble without words any more. The red number and the green dot are
+#   bigger and sit right on the edge, with no ring and no gap; on a glass
+#   bubble they are glass too, and the bubble has no white edge.
 # 4.20.0: words on the Live Chat bubble, and a chat that opens at once.
 #   Words: until the chat is first opened on this phone
 #   (affiliateo_chat_opened_<appId>) the bubble can say something beside its
@@ -144,7 +151,7 @@ description: Mobile affiliate attribution, session tracking and Live Chat for Fl
 # paid-ad install (Meta / TikTok / Google Ads) gets its source labelled
 # server-side with zero merchant work. Additive, no API changes.
 # 3.0.0: event queue + reset/optOut/optIn/flush + TrackedScreen widget.
-version: 4.20.0
+version: 4.21.0
 homepage: https://affiliateo.com
 repository: https://github.com/affiliateo/affiliateo-flutter
 

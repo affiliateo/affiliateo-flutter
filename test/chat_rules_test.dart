@@ -95,8 +95,9 @@ void main() {
 
   test('badge numbers scale with the circle, as on the website', () {
     final m = BadgeMetrics(56);
-    expect([m.pillHeight, m.pillFont, m.pillPadding, m.pillOffset, m.dot, m.dotOffset, m.border], [20, 11, 5, 4, 16, 2, 2]);
-    expect(BadgeMetrics(40).border, 1.5);
+    expect([m.pillHeight, m.pillFont, m.pillPadding, m.pillOffset, m.dot, m.dotOffset], [24, 14, 7, 4, 18, 1]);
+    final small = BadgeMetrics(48);
+    expect([small.pillHeight, small.pillFont, small.pillPadding, small.pillOffset, small.dot, small.dotOffset], [21, 12, 6, 3, 15, 1]);
     expect(badgeText(0), isNull);
     expect(badgeText(3), '3');
     expect(badgeText(12), '9+');

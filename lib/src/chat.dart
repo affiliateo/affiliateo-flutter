@@ -77,10 +77,10 @@ import 'chat_token_store.dart';
 // "Hide chat bubble" action on the bubble that hides it at once. The rules
 // and words are in chat_rules.dart.
 //
-// 4.20.0: words on the bubble, and a chat that opens at once. Until the chat is
-// first opened on this phone (affiliateo_chat_opened_<appId>) the bubble may
-// say something beside its icon, the owner's words or the app's own
-// (Affiliateo.setChatBubbleLabel), as a pill that hangs on the circle's place.
+// 4.20.0: words on the bubble, and a chat that opens at once. The bubble says
+// something beside its icon (always, since 4.21.0), the owner's words or the
+// app's own (Affiliateo.setChatBubbleLabel), as a pill that hangs on the
+// circle's place.
 // The chat page is made once and kept (_ChatPage): loaded ahead out of sight
 // once the bubble was on screen for a moment, drawn by the sheet when the
 // person taps, and kept when the chat closes. It is thrown away when anything
@@ -368,8 +368,8 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _syncShown();
   }
 
-  /// The app's own words on the bubble (setChatBubbleLabel, 4.20.0): '' for
-  /// none, null while the dashboard decides.
+  /// The app's own words on the bubble (setChatBubbleLabel, 4.20.0); null
+  /// or empty while the dashboard decides.
   String? _codeLabel;
   String? get codeLabel => _codeLabel;
 
@@ -476,11 +476,6 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
   /// The app's onChatBubbleHidden.
   VoidCallback? onHidden;
 
-  // Words on the bubble (4.20.0): the chat was opened on this phone before.
-  bool _opened = false;
-
-  /// The phone's note was read for the configured app (or written since).
-  bool _openedRead = false;
 
   // The chat page (4.20.0).
   /// The page loaded ahead, on screen, or kept since the chat closed.
@@ -601,42 +596,6 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _afterBuild(notifyListeners);
   }
 
-  // ── Words on the bubble (4.20.0) ───────────────────────────────────────
-
-  /// Whether the chat was opened on this phone: no words on the bubble then.
-  /// Also while the SDK is configured but has not yet read the phone's note
-  /// (no words that show for a moment and go).
-  bool get openedBefore => _opened || (_env != null && !_openedRead);
-
-  /// Reads whether the chat was opened on this phone before. A thread's key
-  /// says so too: this phone opened it with an SDK from before the note.
-  Future<void> _readOpened(ChatEnv env) async {
-    var saved = false;
-    try {
-      saved = (await _prefs())?.getBool(chatOpenedKey(env.appId)) == true;
-    } catch (_) {
-      // Unreadable storage: the words show.
-    }
-    final thread = !saved && await _loadToken(env.appId) != null;
-    if (!identical(env, _env)) return;
-    if (thread) {
-      _rememberOpened(env.appId);
-    } else {
-      // Opened while this was being read: that stays.
-      _opened = _opened || saved;
-      _openedRead = true;
-    }
-    _afterBuild(notifyListeners);
-  }
-
-  /// The chat is on screen: from now on the bubble is the circle. The phone
-  /// remembers it beside the bubble's place, and like it a sign-out keeps it.
-  void _rememberOpened(String appId) {
-    _opened = true;
-    _openedRead = true;
-    unawaited(_writeFlag(chatOpenedKey(appId)));
-  }
-
   Future<void> _writeFlag(String key) async {
     try {
       await (await _prefs())?.setBool(key, true);
@@ -662,7 +621,6 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
       WidgetsBinding.instance.addObserver(this);
     }
     final env = _env;
-    if (env != null) unawaited(_readOpened(env));
     unawaited(_refreshConfig(force: true));
     unawaited(_refreshUnread(force: true));
   }
@@ -991,8 +949,6 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _restorePending = false;
     onHidden = null;
     _codeLabel = null;
-    _opened = false;
-    _openedRead = false;
     _pageRetry?.cancel();
     _pageRetry = null;
     _page?.stop();
@@ -1014,7 +970,6 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _tryPendingOpen();
     unawaited(_showGreetingIfDue());
     _readHidden(env.appId);
-    unawaited(_readOpened(env));
   }
 
   void _publish() => _afterBuild(_publishNow);
@@ -1182,7 +1137,6 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     final greetingId = dashboardBubble.greetingId;
     if (greetingId != null) unawaited(_prefs().then((p) => p?.setString(_greetingKey(env.appId), greetingId)));
     _greetingPending = false;
-    _rememberOpened(env.appId);
     _publish();
     final read = _lastConfig;
     if (read == null || _now().difference(read) > _configFresh) unawaited(_refreshConfig(force: true));
@@ -2154,9 +2108,9 @@ class _ChatSpinner extends StatelessWidget {
 /// screens its page rules leave out (matched against the name you pass to
 /// `Affiliateo.page`), and while the chat is open.
 ///
-/// Since 4.20.0 it may say something beside its icon until the person first
-/// opens the chat on this phone: your words from the dashboard, or the ones
-/// set with `Affiliateo.setChatBubbleLabel`.
+/// Since 4.20.0 it says something beside its icon (always, since 4.21.0):
+/// "Chat with us" in the person's language, your words from the dashboard, or
+/// the ones set with `Affiliateo.setChatBubbleLabel`.
 ///
 /// Since 4.19.0 the person can hide it: they hold it still for a second, it
 /// rocks and shows a red X, and a tap on the X hides it on this phone until
@@ -2520,7 +2474,7 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
     final language = _deviceLanguage();
     // With words (4.20.0) the bubble is a pill as tall as the circle, as wide
     // as they are and never wider than the window.
-    final own = bubbleLabel(bubble, language, opened: _chat.openedBefore);
+    final own = bubbleLabel(bubble, language);
     final rtl = labelReadsRight(language);
     final width = own.isEmpty ? size : _pillWidth(own, size: size, most: pillMaxWidth(screen.width, margin: margin), rtl: rtl);
     Offset clamp(Offset p) => Offset(
@@ -2691,7 +2645,7 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
                           child: Center(
                             child: CustomPaint(
                               size: const Size.square(hideXSize),
-                              painter: _HideXPainter(border: BadgeMetrics(size).border),
+                              painter: const _HideXPainter(),
                             ),
                           ),
                         ),
@@ -2825,25 +2779,15 @@ class _ChatJiggleState extends State<_ChatJiggle> with SingleTickerProviderState
   }
 }
 
-/// Hide mode's X (4.19.0): a rounded square in the unread number's red with
-/// its white edge, and a white cross of two round-capped strokes.
+/// Hide mode's X (4.19.0): a rounded square in the unread number's red with a
+/// white cross of two round-capped strokes.
 class _HideXPainter extends CustomPainter {
-  _HideXPainter({required this.border});
-
-  /// The white edge's width: the unread number's (BadgeMetrics.border).
-  final double border;
+  const _HideXPainter();
 
   @override
   void paint(Canvas canvas, Size size) {
     final box = RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(hideXRadius));
     canvas.drawRRect(box, Paint()..color = const Color(hideXColor));
-    canvas.drawRRect(
-      box.deflate(border / 2),
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = border
-        ..color = const Color(0xFFFFFFFF),
-    );
     final center = size.center(Offset.zero);
     // Each stroke hideXCrossLength long, crossing at the middle.
     final d = hideXCrossLength / 2 / sqrt2;
@@ -2856,7 +2800,7 @@ class _HideXPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_HideXPainter old) => old.border != border;
+  bool shouldRepaint(_HideXPainter old) => false;
 }
 
 /// The wiggle (4.17.0, version 2): every [seconds] the bubble turns left and
@@ -3172,10 +3116,8 @@ class _GlyphPainter extends CustomPainter {
   bool shouldRepaint(_GlyphPainter old) => old.color != color;
 }
 
-/// Where the red number and the green dot sit on a bubble, and the gaps
-/// around them (4.20.0). The gap is the badge's outer shape, where its white
-/// ring used to be: the bubble is cut out there, so the app behind it shows
-/// through, and the badge itself is drawn smaller by the ring on each side.
+/// Where the red number and the green dot sit on a bubble: right on its round
+/// edge, with no ring and no gap around them (4.21.0).
 @visibleForTesting
 class BubbleBadges {
   /// [size] is the bubble's (a pill is wider than tall: the badges sit at its
@@ -3184,45 +3126,26 @@ class BubbleBadges {
   BubbleBadges(Size size, {required double? number, required bool online}) {
     final m = BadgeMetrics(size.height);
     if (number != null) {
-      final width = max(m.pillHeight, number + m.pillPadding * 2 + m.border * 2);
-      final gap = RRect.fromRectAndRadius(
+      final width = max(m.pillHeight, number + m.pillPadding * 2);
+      numberPill = RRect.fromRectAndRadius(
         Rect.fromLTWH(size.width + m.pillOffset - width, -m.pillOffset, width, m.pillHeight),
         Radius.circular(m.pillHeight / 2),
       );
-      numberGap = gap;
-      numberPill = gap.deflate(m.border);
     }
-    if (online) {
-      final gap = Rect.fromLTWH(-m.dotOffset, -m.dotOffset, m.dot, m.dot);
-      dotGap = gap;
-      dot = gap.deflate(m.border);
-    }
+    if (online) dot = Rect.fromLTWH(-m.dotOffset, -m.dotOffset, m.dot, m.dot);
   }
 
-  RRect? numberGap;
   RRect? numberPill;
-  Rect? dotGap;
   Rect? dot;
-
-  /// [shape] with the gaps cut out.
-  Path cut(Path shape) {
-    var left = shape;
-    final number = numberGap;
-    if (number != null) left = Path.combine(PathOperation.difference, left, Path()..addRRect(number));
-    final online = dotGap;
-    if (online != null) left = Path.combine(PathOperation.difference, left, Path()..addOval(online));
-    return left;
-  }
 }
 
 /// The bubble as the website and the other SDKs draw it: solid is the color
 /// with light from the top left and a shadow in its own color; glass is the
-/// color at 60%, light from the top, a fine white edge and a soft dark
-/// shadow. The speech bubble is the icon color, and with [words] (4.20.0) the
+/// color at 60%, light from the top and a soft dark shadow, with no edge. The speech bubble is the icon color, and with [words] (4.20.0) the
 /// same look covers a pill: the icon, then the words, the other way around in
 /// Arabic ([rtl]). The red number and the green dot (while someone is online)
-/// sit on its edge, each in a gap the bubble is cut out for ([BubbleBadges]),
-/// sized with the circle and never with the font setting.
+/// sit on its edge with no ring around them ([BubbleBadges]), glass when the
+/// bubble is, sized with the circle and never with the font setting.
 class _BubblePainter extends CustomPainter {
   _BubblePainter({
     required this.color,
@@ -3267,9 +3190,6 @@ class _BubblePainter extends CustomPainter {
           )..layout());
     final badges = BubbleBadges(size, number: number?.width, online: online);
 
-    // The bubble and its shadow, everywhere but in the gaps.
-    canvas.save();
-    canvas.clipPath(badges.cut(Path()..addRect(box.inflate(s))));
     canvas.drawShadow(Path()..addRRect(shape), glass ? const Color(0x2E000000) : color.withAlpha(0x59), 4, false);
     if (glass) {
       canvas.drawRRect(shape, Paint()..color = Color.fromARGB(150, _r(color), _g(color), _b(color)));
@@ -3281,13 +3201,6 @@ class _BubblePainter extends CustomPainter {
             end: Alignment.bottomCenter,
             colors: [Color(0x5AFFFFFF), Color(0x00FFFFFF)],
           ).createShader(box),
-      );
-      canvas.drawRRect(
-        shape.deflate(0.5),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1
-          ..color = const Color(0x8CFFFFFF),
       );
     } else {
       // color-mix(in oklab, color 55%, white), close enough in plain RGB.
@@ -3303,7 +3216,6 @@ class _BubblePainter extends CustomPainter {
           ).createShader(box),
       );
     }
-    canvas.restore();
 
     if (words.isEmpty) {
       canvas.drawPath(_speechBubble(s), Paint()..color = iconColor);
@@ -3319,11 +3231,31 @@ class _BubblePainter extends CustomPainter {
 
     final numberPill = badges.numberPill;
     if (number != null && numberPill != null) {
-      canvas.drawRRect(numberPill, Paint()..color = const Color(0xFFEF4444));
+      _badge(canvas, numberPill, const Color(0xFFEF4444));
       number.paint(canvas, numberPill.center - Offset(number.width / 2, number.height / 2));
     }
     final dot = badges.dot;
-    if (dot != null) canvas.drawOval(dot, Paint()..color = const Color(0xFF22C55E));
+    if (dot != null) _badge(canvas, RRect.fromRectAndRadius(dot, Radius.circular(dot.height / 2)), const Color(0xFF22C55E));
+  }
+
+  /// The red number's or the green dot's shape in its color. Glass when the
+  /// bubble is: see-through, with more of its color than the bubble keeps so
+  /// white digits stay easy to read, and light at the top.
+  void _badge(Canvas canvas, RRect shape, Color color) {
+    if (!glass) {
+      canvas.drawRRect(shape, Paint()..color = color);
+      return;
+    }
+    canvas.drawRRect(shape, Paint()..color = Color.fromARGB(209, _r(color), _g(color), _b(color)));
+    canvas.drawRRect(
+      shape,
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0x5AFFFFFF), Color(0x00FFFFFF)],
+        ).createShader(shape.outerRect),
+    );
   }
 
   /// The website bubble's speech bubble (public/chat.js, a 24-point drawing)
