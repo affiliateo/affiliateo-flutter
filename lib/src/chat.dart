@@ -2778,7 +2778,7 @@ class _ChatJiggleState extends State<_ChatJiggle> with SingleTickerProviderState
   }
 }
 
-/// Hide mode's X (4.19.0): a rounded square in the unread number's red with a
+/// Hide mode's X (4.19.0): a circle (4.21.1) in the unread number's red with a
 /// white cross of two round-capped strokes.
 class _HideXPainter extends CustomPainter {
   const _HideXPainter();

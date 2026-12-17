@@ -192,9 +192,10 @@ double jiggleAngle(double t) {
   return -jiggleDegrees + 2 * jiggleDegrees * t.clamp(0.0, 1.0);
 }
 
-/// The X's rounded square, in points: its side and corner radius.
+/// The X's circle (4.21.1), in points: its side, and a corner radius of half
+/// of it.
 const double hideXSize = 18;
-const double hideXRadius = 6;
+const double hideXRadius = 9;
 
 /// Where the X's square starts, from the circle's top-left corner, in points
 /// (both ways): a little over the circle's edge.

@@ -19,7 +19,7 @@ void main() {
 
     test('the X: an 18 point square, corners of 6, at (-3, -3), a 36 point target, the unread red', () {
       expect(hideXSize, 18);
-      expect(hideXRadius, 6);
+      expect(hideXRadius, hideXSize / 2);
       expect(hideXOffset, -3);
       expect(hideXTarget, 36);
       // At least 9 points past the square on each side.
