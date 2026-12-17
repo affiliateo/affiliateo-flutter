@@ -207,7 +207,8 @@ void main() {
       expect(parseHostMessage('{"type":"affiliateo:chat-link","url":"https://a.com/ b"}'), isNull);
       expect(parseHostMessage('{"type":"affiliateo:chat-link","url":"https://user@a.com/"}'), isNull);
       expect(parseHostMessage('{"type":"affiliateo:chat-link","url":"https://a.com/${'x' * 2100}"}'), isNull);
-      expect(parseHostMessage('{"type":"affiliateo:chat-ready"}'), isNull);
+      // A message counted by the page itself (4.20.0).
+      expect(parseHostMessage('{"type":"affiliateo:chat-message"}'), isNull);
       expect(parseHostMessage('not json'), isNull);
       expect(parseHostMessage('[1]'), isNull);
     });

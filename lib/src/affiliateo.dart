@@ -346,7 +346,11 @@ class Affiliateo with WidgetsBindingObserver {
     // Replies to this person's chat find the phone under their id (4.17.0):
     // it is registered again at once when they signed in from anonymous, and
     // after a switch of person only once they have a thread of their own.
-    if (changed) LiveChat.instance.syncPush();
+    if (changed) {
+      LiveChat.instance.syncPush();
+      // A chat page loaded ahead for who they were is not shown (4.20.0).
+      LiveChat.instance.personChanged();
+    }
     if (changed || hadPendingLogout || hashChanged) await _saveUserState();
     // Already confirmed this launch: nothing to send.
     if (_syncedUser == uid && _syncedEmailHash == _emailHash) return;
@@ -381,6 +385,7 @@ class Affiliateo with WidgetsBindingObserver {
     _syncedUser = null;
     _syncedEmailHash = null;
     _logoutPending = true;
+    LiveChat.instance.personChanged();
     // A freeAccess() that cannot reach the server must not unlock from the
     // person who just left.
     _freeAccessEpoch++;
@@ -790,8 +795,10 @@ class Affiliateo with WidgetsBindingObserver {
     _instance._log('optOut');
     _instance._optedOut = true;
     // The chat carries no device id from now on, so no reply could find this
-    // phone: Affiliateo forgets its push token (4.17.0).
+    // phone: Affiliateo forgets its push token (4.17.0), and a chat page
+    // that was told who they are goes (4.20.0).
     LiveChat.instance.syncPush();
+    LiveChat.instance.personChanged();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_optOutKey, 'true');
     await _instance._queue?.clear();
@@ -806,6 +813,7 @@ class Affiliateo with WidgetsBindingObserver {
     _instance._optedOut = false;
     // The phone may get its chat replies as notifications again (4.17.0).
     LiveChat.instance.syncPush();
+    LiveChat.instance.personChanged();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_optOutKey);
   }
@@ -1175,6 +1183,19 @@ class Affiliateo with WidgetsBindingObserver {
   /// ```
   static void setChatBubbleWiggle({required int? seconds}) => LiveChat.instance.setWiggle(seconds);
 
+  /// The words on the chat bubble (4.20.0), over the ones in your dashboard:
+  /// "Need help?" beside the chat icon, up to 24 characters, in your app's
+  /// own language. An empty text is no words (the round bubble), null hands
+  /// it back to the dashboard. Call it at any time; the bubble follows.
+  ///
+  /// The words show until the person first opens the chat on this phone, then
+  /// the bubble is round for good, whatever you set here.
+  ///
+  /// ```dart
+  /// Affiliateo.setChatBubbleLabel('Need help?');
+  /// ```
+  static void setChatBubbleLabel(String? text) => LiveChat.instance.setLabel(text);
+
   // ── Hold to hide (4.19.0) ──────────────────────────────────────────────
 
   /// Runs [action] once each time the person hides the chat bubble
@@ -1400,6 +1421,8 @@ class Affiliateo with WidgetsBindingObserver {
           appAccountToken: appleToken,
           obfuscatedAccountId: obfuscatedAccountId,
         );
+        // The chat page is told the visitor id (4.20.0).
+        LiveChat.instance.personChanged();
         _log('identify success', {
           'visitor': result.visitorId,
           'matched': result.matched,

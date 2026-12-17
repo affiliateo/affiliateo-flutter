@@ -6,8 +6,10 @@ import 'dart:math';
 // ignore: unnecessary_import
 import 'dart:ui' show Brightness, PlatformDispatcher;
 
+import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart' show LongPressGestureRecognizer;
+import 'package:flutter/material.dart' show CircularProgressIndicator;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart' show HapticFeedback;
@@ -74,6 +76,19 @@ import 'chat_token_store.dart';
 // bubble going away ends hide mode without hiding. Screen readers get a
 // "Hide chat bubble" action on the bubble that hides it at once. The rules
 // and words are in chat_rules.dart.
+//
+// 4.20.0: words on the bubble, and a chat that opens at once. Until the chat is
+// first opened on this phone (affiliateo_chat_opened_<appId>) the bubble may
+// say something beside its icon, the owner's words or the app's own
+// (Affiliateo.setChatBubbleLabel), as a pill that hangs on the circle's place.
+// The chat page is made once and kept (_ChatPage): loaded ahead out of sight
+// once the bubble was on screen for a moment, drawn by the sheet when the
+// person taps, and kept when the chat closes. It is thrown away when anything
+// it was made with changes (chat_rules.dart chatPageKey), on a sign-out, when
+// the chat is switched off, on a memory warning, when it did not load, and
+// after half an hour. A config that says "on" opens the chat with no wait for
+// the network; it is read again behind the chat. The green dot shows beside
+// the red number too, and where both had a white ring the bubble is cut out.
 
 /// The chat's state, for a button of your own (`Affiliateo.chatState`).
 @immutable
@@ -179,11 +194,24 @@ class _SecureStore implements ChatSecretStore {
   Future<void> remove(String name) => _storage.delete(key: name, iOptions: _ios, aOptions: _android);
 }
 
+/// The phone's settings, as the app's binding has them (a test sets them
+/// there); straight from the engine before there is one.
+PlatformDispatcher get _phone {
+  try {
+    return WidgetsBinding.instance.platformDispatcher;
+  } catch (_) {
+    return PlatformDispatcher.instance;
+  }
+}
+
 /// The phone's first preferred language.
 String _deviceLanguage() {
-  final locales = PlatformDispatcher.instance.locales;
+  final locales = _phone.locales;
   return locales.isEmpty ? 'en' : locales.first.toLanguageTag();
 }
+
+/// The phone is in dark mode.
+bool _phoneDark() => _phone.platformBrightness == Brightness.dark;
 
 String _posKey(String appId) => 'affiliateo_chat_pos_$appId';
 String _greetingKey(String appId) => 'affiliateo_chat_greeting_seen_$appId';
@@ -264,6 +292,9 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
   static const _unreadEvery = Duration(seconds: 30);
   static const _timeout = Duration(seconds: 15);
 
+  /// A config this young is not read again when the chat opens (4.20.0).
+  static const _configFresh = Duration(seconds: 3);
+
   ChatEnv? _env;
   ChatTokenStore _tokens = ChatTokenStore(_SecureStore(), _PrefsStore());
 
@@ -330,7 +361,22 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
       );
 
   /// The send color and placeholder the app's own code set (AffiliateoChat).
-  ChatLook widgetLook = const ChatLook();
+  ChatLook get widgetLook => _widgetLook;
+  ChatLook _widgetLook = const ChatLook();
+  set widgetLook(ChatLook look) {
+    _widgetLook = look;
+    _syncShown();
+  }
+
+  /// The app's own words on the bubble (setChatBubbleLabel, 4.20.0): '' for
+  /// none, null while the dashboard decides.
+  String? _codeLabel;
+  String? get codeLabel => _codeLabel;
+
+  void setLabel(String? text) {
+    _codeLabel = text;
+    _afterBuild(notifyListeners);
+  }
 
   /// The app's own seconds between two wiggles (setChatBubbleWiggle, 4.17.0):
   /// 0 for none, null while the app never said (the dashboard decides).
@@ -429,6 +475,31 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
 
   /// The app's onChatBubbleHidden.
   VoidCallback? onHidden;
+
+  // Words on the bubble (4.20.0): the chat was opened on this phone before.
+  bool _opened = false;
+
+  /// The phone's note was read for the configured app (or written since).
+  bool _openedRead = false;
+
+  // The chat page (4.20.0).
+  /// The page loaded ahead, on screen, or kept since the chat closed.
+  _ChatPage? _page;
+
+  /// The next try of a page that did not load while the chat is on screen.
+  Timer? _pageRetry;
+
+  /// Bubbles on screen right now (placed is not enough).
+  int _bubblesShown = 0;
+
+  /// Counts [chatWarmAfter] of a bubble on screen, for what [_shownFor] says.
+  Timer? _shownTimer;
+  String? _shownFor;
+
+  /// Apps the server was told about in this launch: this phone saw the bubble.
+  final Set<String> _seenTried = <String>{};
+
+  DateTime Function() _now = DateTime.now;
 
   /// configure() ran: where to ask and what the SDK knows.
   void attach(ChatEnv env) {
@@ -530,6 +601,50 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _afterBuild(notifyListeners);
   }
 
+  // ── Words on the bubble (4.20.0) ───────────────────────────────────────
+
+  /// Whether the chat was opened on this phone: no words on the bubble then.
+  /// Also while the SDK is configured but has not yet read the phone's note
+  /// (no words that show for a moment and go).
+  bool get openedBefore => _opened || (_env != null && !_openedRead);
+
+  /// Reads whether the chat was opened on this phone before. A thread's key
+  /// says so too: this phone opened it with an SDK from before the note.
+  Future<void> _readOpened(ChatEnv env) async {
+    var saved = false;
+    try {
+      saved = (await _prefs())?.getBool(chatOpenedKey(env.appId)) == true;
+    } catch (_) {
+      // Unreadable storage: the words show.
+    }
+    final thread = !saved && await _loadToken(env.appId) != null;
+    if (!identical(env, _env)) return;
+    if (thread) {
+      _rememberOpened(env.appId);
+    } else {
+      // Opened while this was being read: that stays.
+      _opened = _opened || saved;
+      _openedRead = true;
+    }
+    _afterBuild(notifyListeners);
+  }
+
+  /// The chat is on screen: from now on the bubble is the circle. The phone
+  /// remembers it beside the bubble's place, and like it a sign-out keeps it.
+  void _rememberOpened(String appId) {
+    _opened = true;
+    _openedRead = true;
+    unawaited(_writeFlag(chatOpenedKey(appId)));
+  }
+
+  Future<void> _writeFlag(String key) async {
+    try {
+      await (await _prefs())?.setBool(key, true);
+    } catch (_) {
+      // Unwritable storage: it holds for this launch.
+    }
+  }
+
   /// The app is in front (the wiggle and the banner wait for it).
   bool get active => _active;
 
@@ -546,6 +661,8 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
       _observing = true;
       WidgetsBinding.instance.addObserver(this);
     }
+    final env = _env;
+    if (env != null) unawaited(_readOpened(env));
     unawaited(_refreshConfig(force: true));
     unawaited(_refreshUnread(force: true));
   }
@@ -567,8 +684,26 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     }
     _syncSocket();
     _syncAppChannel();
+    _syncShown();
     // The bubble's wiggle rests while the app is at the back.
     notifyListeners();
+  }
+
+  /// Dark mode went on or off: a page made for the other one is not shown.
+  @override
+  void didChangePlatformBrightness() => _syncShown();
+
+  /// Another language: the same, and the bubble's own words follow it.
+  @override
+  void didChangeLocales(List<Locale>? locales) {
+    _syncShown();
+    _afterBuild(notifyListeners);
+  }
+
+  /// The phone is short of memory: a page nobody sees goes first (4.20.0).
+  @override
+  void didHaveMemoryPressure() {
+    if (!_isOpen) _dropPage();
   }
 
   /// An AffiliateoChat came on screen: the app channel runs while one is.
@@ -581,6 +716,170 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
   void bubbleRemoved() {
     _bubbles = max(0, _bubbles - 1);
     _syncAppChannel();
+  }
+
+  // ── The page loaded ahead, and who sees the bubble (4.20.0) ────────────
+
+  /// A bubble came on screen. Called while the app is being drawn: it only
+  /// starts a timer.
+  void bubbleShown() {
+    _bubblesShown++;
+    _syncShown();
+  }
+
+  /// It went: hidden, covered, or the chat opened.
+  void bubbleGone() {
+    _bubblesShown = max(0, _bubblesShown - 1);
+    _syncShown();
+  }
+
+  /// Who the chat is for changed: their ids, or the opt-out. A page loaded
+  /// ahead for who they were is not shown any more; opted out, one that was
+  /// told who they are goes at once.
+  void personChanged() {
+    if (!_isOpen && _page?.withIds == true && _env?.optedOut() == true) _dropPage();
+    _syncShown();
+  }
+
+  /// The [chatWarmAfter] wait: it runs while a bubble is on screen, the app is
+  /// in front and the chat is closed, and starts again when something a page
+  /// is made with changes. A page that did not load is not tried again before
+  /// one of these does.
+  void _syncShown() {
+    final env = _env;
+    final on = env != null && _bubblesShown > 0 && _active && _enabled && !_isOpen;
+    final next = on ? '${_pageFacts(env)} ${_token ?? ''}' : null;
+    if (next == _shownFor) return;
+    _shownFor = next;
+    _shownTimer?.cancel();
+    _shownTimer = next == null
+        ? null
+        : Timer(chatWarmAfter, () {
+            unawaited(_sendSeen());
+            unawaited(_warmPage());
+          });
+  }
+
+  /// Tells Affiliateo that this phone saw the bubble, once per install and
+  /// app. No answer: the next launch tries again. Not while opted out.
+  Future<void> _sendSeen() async {
+    final env = _env;
+    final person = env?.deviceId();
+    if (env == null || person == null || person.isEmpty || env.optedOut() || !_seenTried.add(env.appId)) return;
+    final key = chatSeenKey(env.appId);
+    try {
+      if ((await _prefs())?.getBool(key) == true) return;
+      final body = chatSeenBody(
+        appId: env.appId,
+        person: person,
+        visitorId: env.visitorId(),
+        android: Platform.isAndroid,
+      );
+      final res = await http
+          .post(
+            Uri.parse('${env.apiBase}/api/live-chat/reach'),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode(body),
+          )
+          .timeout(_timeout);
+      if (res.statusCode >= 200 && res.statusCode < 300) await _writeFlag(key);
+    } catch (_) {
+      // The next launch tries again.
+    }
+  }
+
+  /// What a chat page made now would be made with, beside the thread's key.
+  String _pageFacts(ChatEnv env, {String? sendColor, String? placeholder}) => chatPageKey(
+        apiBase: env.apiBase,
+        appId: env.appId,
+        optedOut: env.optedOut(),
+        userId: env.userId(),
+        visitorId: env.visitorId(),
+        deviceId: env.deviceId(),
+        signOuts: _signOuts,
+        dark: _phoneDark(),
+        language: _deviceLanguage(),
+        sendColor: sendColor ?? widgetLook.sendColor,
+        placeholder: placeholder ?? widgetLook.placeholder,
+        config: _config.print,
+      );
+
+  /// The kept page, when it may be shown to this person now; null otherwise.
+  _ChatPage? _pageFor(String facts, String? token) {
+    final page = _page;
+    if (page == null) return null;
+    final fits = chatPageFits(
+      madeWith: page.facts,
+      madeToken: page.token,
+      madeAt: page.madeAt,
+      failed: page.failed,
+      facts: facts,
+      token: token,
+      now: _now(),
+    );
+    return fits ? page : null;
+  }
+
+  /// A new page in place of the last one, and starts loading it. [warm]: ahead,
+  /// nobody sees it yet. Null on a platform with no web view.
+  _ChatPage? _makePage(ChatEnv env, String? token, {required bool warm, String? sendColor, String? placeholder}) {
+    _dropPage();
+    final _ChatPage page;
+    try {
+      page = _ChatPage(
+        chat: this,
+        env: env,
+        facts: _pageFacts(env, sendColor: sendColor, placeholder: placeholder),
+        token: token,
+        signOuts: _signOuts,
+        sendColor: sendColor ?? widgetLook.sendColor,
+        placeholder: placeholder ?? widgetLook.placeholder,
+      );
+    } catch (_) {
+      env.log('chat: no web view on this platform');
+      return null;
+    }
+    _page = page;
+    page.load(warm: warm);
+    return page;
+  }
+
+  /// Throws the page away, with everything in it.
+  void _dropPage() {
+    _pageRetry?.cancel();
+    _pageRetry = null;
+    final page = _page;
+    _page = null;
+    page?.throwAway();
+  }
+
+  /// Loads the page ahead, unless one that may be shown is here. Battery saver
+  /// and Low Power Mode are not looked at: Flutter cannot tell without another
+  /// package.
+  Future<void> _warmPage() async {
+    final env = _env;
+    bool may() => !_isOpen && _enabled && env != null && !env.optedOut();
+    if (env == null || !may()) return;
+    final signOut = _signOuts;
+    final token = await _loadToken(env.appId);
+    if (signOut != _signOuts || !identical(env, _env) || !may()) return;
+    if (_pageFor(_pageFacts(env), token) == null) _makePage(env, token, warm: true);
+  }
+
+  /// The page did not load, or its process is gone. Out of sight it is thrown
+  /// away. On screen the spinner shows and it is tried again every
+  /// [chatRetryEvery].
+  void _pageFailed(_ChatPage page) {
+    if (!identical(page, _page)) return;
+    _env?.log('chat: the chat page did not load');
+    if (!_isOpen) {
+      _dropPage();
+      return;
+    }
+    _pageRetry?.cancel();
+    _pageRetry = Timer(chatRetryEvery, () {
+      if (_isOpen && identical(page, _page) && !page.ready) page.load(warm: false);
+    });
   }
 
   /// Whether the business has the chat on for this app (asks the server when
@@ -606,6 +905,8 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     bool greetingPending = false,
   }) {
     _known = true;
+    // As young as a config just read: opening the chat does not ask again.
+    _lastConfig = _now();
     _enabled = enabled;
     _showBubble = showBubble;
     _online = online;
@@ -638,8 +939,13 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
   void debugActive(bool active) {
     _active = active;
     if (!active) banner.value = null;
+    _syncShown();
     notifyListeners();
   }
+
+  /// Tests only: what time it is, for how old a config or a page is.
+  @visibleForTesting
+  set debugNow(DateTime Function() now) => _now = now;
 
   /// Tests only: back to a chat nobody has used and an SDK that is not
   /// configured yet. Call it inside the test: the stores keep their work in
@@ -684,6 +990,17 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _hiddenWrites++;
     _restorePending = false;
     onHidden = null;
+    _codeLabel = null;
+    _opened = false;
+    _openedRead = false;
+    _pageRetry?.cancel();
+    _pageRetry = null;
+    _page?.stop();
+    _page = null;
+    _seenTried.clear();
+    _now = DateTime.now;
+    _lastConfig = null;
+    _lastUnread = null;
     _publish();
   }
 
@@ -697,6 +1014,7 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _tryPendingOpen();
     unawaited(_showGreetingIfDue());
     _readHidden(env.appId);
+    unawaited(_readOpened(env));
   }
 
   void _publish() => _afterBuild(_publishNow);
@@ -714,6 +1032,7 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     _syncSocket();
     _syncAppChannel();
+    _syncShown();
     unawaited(_showGreetingIfDue());
   }
 
@@ -729,16 +1048,20 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     final env = _env;
     if (env == null) return Future<void>.value();
     final last = _lastConfig;
-    if (!force && last != null && DateTime.now().difference(last) < _configEvery) return Future<void>.value();
+    if (!force && last != null && _now().difference(last) < _configEvery) return Future<void>.value();
     return _configInFlight ??= _askConfig(env).whenComplete(() => _configInFlight = null);
   }
 
   Future<void> _askConfig(ChatEnv env) async {
-    _lastConfig = DateTime.now();
+    _lastConfig = _now();
     try {
       final res = await http
           .get(Uri.parse('${env.apiBase}/api/live-chat/config?app=${Uri.encodeComponent(env.appId)}'))
           .timeout(_timeout);
+      if (_enabled && configAnswerUnknown(res.statusCode)) {
+        env.log('chat: config check failed (server)');
+        return;
+      }
       final config = readChatConfig(res.statusCode == 200 ? jsonDecode(res.body) : null);
       // The chat is on: the app channel may be tried again.
       if (config.enabled) _appRefused = false;
@@ -756,6 +1079,11 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _online = config.online;
     dashboardBubble = config.bubble;
     _config = config;
+    if (!config.enabled) {
+      // Off: an open chat closes, and nothing of it is kept.
+      close();
+      _dropPage();
+    }
     final greetingId = config.enabled ? dashboardBubble.greetingId : null;
     if (greetingId == null || env == null) {
       _greetingPending = false;
@@ -776,11 +1104,8 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
   void _appFrame(Object? data) {
     final config = readAppFrame(data);
     if (config == null) return;
-    _lastConfig = DateTime.now();
-    if (!config.enabled) {
-      _env?.log('chat: the chat was switched off for this app');
-      close();
-    }
+    _lastConfig = _now();
+    if (!config.enabled) _env?.log('chat: the chat was switched off for this app');
     unawaited(_applyConfig(config, _env));
   }
 
@@ -820,7 +1145,9 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// Opens the chat on [navigator]. [look] is the app's own send color and
-  /// placeholder, over the ones AffiliateoChat set.
+  /// placeholder, over the ones AffiliateoChat set. With a config that says
+  /// "on" here it does not wait for the network (4.20.0): the config is read
+  /// again behind the chat, which closes if the answer is "off".
   Future<void> open(NavigatorState navigator, {ChatLook? look}) async {
     final env = _env;
     if (env == null) {
@@ -842,33 +1169,27 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     final token = await _loadToken(env.appId);
     if (signOut != _signOuts || _isOpen || !navigator.mounted) return;
     _token = token;
+    final sendColor = look?.sendColor;
+    final placeholder = look?.placeholder;
+    // The page loaded ahead, or kept from last time, while nothing it was
+    // made with has changed; a new one otherwise.
+    final page = _pageFor(_pageFacts(env, sendColor: sendColor, placeholder: placeholder), token) ??
+        _makePage(env, token, warm: false, sendColor: sendColor, placeholder: placeholder);
+    if (page == null) return;
     _isOpen = true;
+    page.show(true);
     // They see the greeting now; a new one counts again.
     final greetingId = dashboardBubble.greetingId;
     if (greetingId != null) unawaited(_prefs().then((p) => p?.setString(_greetingKey(env.appId), greetingId)));
     _greetingPending = false;
+    _rememberOpened(env.appId);
     _publish();
+    final read = _lastConfig;
+    if (read == null || _now().difference(read) > _configFresh) unawaited(_refreshConfig(force: true));
 
-    final sendColor = look?.sendColor ?? widgetLook.sendColor;
-    final placeholder = look?.placeholder ?? widgetLook.placeholder;
-    final url = chatPageUrl(
-      apiBase: env.apiBase,
-      appId: env.appId,
-      android: Platform.isAndroid,
-      language: _deviceLanguage(),
-      optedOut: env.optedOut(),
-      deviceId: env.deviceId(),
-      visitorId: env.visitorId(),
-      userId: env.userId(),
-      token: token,
-      sendColor: sendColor,
-      placeholder: placeholder,
-    );
     final route = _ChatSheetRoute(
       closeLabel: chatWords(_deviceLanguage())[1],
-      // openedAt: a token the sheet hands over after a sign-out since then
-      // belongs to the person who left.
-      page: _ChatSheet(url: url, env: env, chat: this, openedAt: signOut),
+      page: _ChatSheet(page: page, chat: this),
     );
     _sheet = route;
     try {
@@ -884,6 +1205,16 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _sheet = null;
     _isOpen = false;
     _unread = 0;
+    _pageRetry?.cancel();
+    _pageRetry = null;
+    // The page is kept for the next open (4.20.0), unless it never loaded, or
+    // the person opted out since it was told who they are.
+    final page = _page;
+    if (page != null && (page.failed || (page.withIds && _env?.optedOut() == true))) {
+      _dropPage();
+    } else {
+      page?.show(false);
+    }
     _publish();
     // A sign-in since the phone was registered: it is registered as that
     // person now, so their replies find it (the same registration is sent once).
@@ -935,6 +1266,9 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
     _openRetry?.cancel();
     _openRetry = null;
     close();
+    // The page goes with everything in it (4.20.0): nothing of the last
+    // person's chat is left for the next one.
+    _dropPage();
     _publish();
     final env = _env;
     if (env == null) {
@@ -1382,50 +1716,27 @@ class _ChatSheetRoute extends PopupRoute<void> {
   }
 }
 
-class _ChatSheet extends StatefulWidget {
-  const _ChatSheet({required this.url, required this.env, required this.chat, required this.openedAt});
-
-  final String url;
-  final ChatEnv env;
-  final LiveChat chat;
-  final int openedAt;
-
-  @override
-  State<_ChatSheet> createState() => _ChatSheetState();
-}
-
-class _ChatSheetState extends State<_ChatSheet> {
-  late final WebViewController _web;
-
-  /// The key only the chat page's own frame is given (review S18): Flutter's
-  /// web view puts its channels in every frame, so a message without it is a
-  /// frame's, and nothing happens.
-  final String _key = _newKey();
-
-  static String _newKey() {
-    final random = Random.secure();
-    return List.generate(16, (_) => random.nextInt(256)).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-  }
-
-  /// This sheet's route, so the chat hears it went away however it went.
-  ModalRoute<Object?>? _route;
-
-  /// A link the page names opens at most this often.
-  DateTime _lastLink = DateTime.fromMillisecondsSinceEpoch(0);
-  double _drag = 0;
-
-  bool get _dark => PlatformDispatcher.instance.platformBrightness == Brightness.dark;
-
-  @override
-  void initState() {
-    super.initState();
-    final env = widget.env;
-    _web = WebViewController()
+/// The chat page in its web view (4.20.0). Made once and kept: loaded ahead
+/// while nobody sees it, drawn by the sheet while the chat is open, and told
+/// when it is on screen and when it is not ([chatHostScript]). The controller
+/// owns the web view, which loads and runs with no widget attached, so the page
+/// lives for as long as LiveChat holds it.
+class _ChatPage extends ChangeNotifier {
+  _ChatPage({
+    required this.chat,
+    required this.env,
+    required this.facts,
+    required this.token,
+    required this.signOuts,
+    required this.sendColor,
+    required this.placeholder,
+  }) : withIds = !env.optedOut() {
+    web
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(_dark ? const Color(0xFF111214) : const Color(0xFFFFFFFF))
-      // Tells the page an app opened it; it carries nothing until the page
-      // has the key (_giveKey).
-      ..addJavaScriptChannel(chatBridgeName, onMessageReceived: (_) {})
+      ..setBackgroundColor(_phoneDark() ? _sheetDark : _sheetLight)
+      // Tells the page an app opened it. Until the page has the key
+      // (_giveKey) it carries one thing only: that the page is ready.
+      ..addJavaScriptChannel(chatBridgeName, onMessageReceived: (m) => _unkeyed(m.message))
       ..addJavaScriptChannel(chatKeyedBridgeName, onMessageReceived: (m) => unawaited(_received(m.message)))
       ..setNavigationDelegate(
         NavigationDelegate(
@@ -1439,21 +1750,141 @@ class _ChatSheetState extends State<_ChatSheet> {
           )
               ? NavigationDecision.navigate
               : NavigationDecision.prevent,
-          onPageFinished: (url) => unawaited(_giveKey(url)),
+          onPageFinished: (url) => unawaited(_finished(url)),
+          onWebResourceError: (error) {
+            // The page itself, while it is not there yet (once it is, it says
+            // by itself when the network is gone), or its process dying.
+            final died = error.errorType == WebResourceErrorType.webContentProcessTerminated;
+            if (died || (!ready && error.isForMainFrame != false)) _fail();
+          },
         ),
       );
-    unawaited(_web.loadRequest(Uri.parse(widget.url)));
+  }
+
+  final LiveChat chat;
+  final ChatEnv env;
+
+  /// What it was made with ([chatPageKey]).
+  final String facts;
+
+  /// The thread's key: the one it was opened with, or the one it has handed
+  /// over since.
+  String? token;
+
+  /// The sign-outs before it was made: a key it hands over after one more
+  /// belongs to the person who left.
+  final int signOuts;
+  final String? sendColor;
+  final String? placeholder;
+
+  /// It was told who the person is (they had not opted out).
+  final bool withIds;
+
+  final WebViewController web = WebViewController();
+
+  /// When it was last loaded.
+  DateTime madeAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// The page said it is there. Until then the sheet shows a spinner.
+  bool ready = false;
+
+  /// It did not load, or its process is gone.
+  bool failed = false;
+
+  /// The person sees it.
+  bool _onScreen = false;
+  bool _gone = false;
+
+  /// Counts [chatReadyWait] from the end of the load.
+  Timer? _readyTimer;
+
+  /// The sheet that draws the web view.
+  _ChatSheetState? sheet;
+
+  /// The key only the chat page's own frame is given (review S18): Flutter's
+  /// web view puts its channels in every frame, so a message without it is a
+  /// frame's, and nothing happens.
+  final String _key = _newKey();
+
+  static String _newKey() {
+    final random = Random.secure();
+    return List.generate(16, (_) => random.nextInt(256)).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  /// A link the page names opens at most this often.
+  DateTime _lastLink = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Loads the page, or loads it again after it failed.
+  void load({required bool warm}) {
+    if (_gone) return;
+    ready = false;
+    failed = false;
+    madeAt = chat._now();
+    final url = chatPageUrl(
+      apiBase: env.apiBase,
+      appId: env.appId,
+      android: Platform.isAndroid,
+      language: _deviceLanguage(),
+      optedOut: env.optedOut(),
+      deviceId: env.deviceId(),
+      visitorId: env.visitorId(),
+      userId: env.userId(),
+      token: token,
+      sendColor: sendColor,
+      placeholder: placeholder,
+      warm: warm,
+    );
+    unawaited(web.loadRequest(Uri.parse(url)).catchError((Object _) => _fail()));
+  }
+
+  /// The chat is on screen (true), or closed and kept (false).
+  void show(bool onScreen) {
+    _onScreen = onScreen;
+    unawaited(_tell());
+    if (!onScreen) unawaited(_emptyPageStorage());
+  }
+
+  /// Thrown away: its storage is emptied and the page in it is gone at once,
+  /// whenever the phone takes the web view itself back.
+  void throwAway() {
+    if (_gone) return;
+    stop();
+    unawaited(_empty());
+  }
+
+  /// Nothing it says counts from now on.
+  void stop() {
+    _gone = true;
+    _readyTimer?.cancel();
+    _readyTimer = null;
+  }
+
+  Future<void> _empty() async {
+    await _emptyPageStorage();
+    try {
+      await web.loadRequest(Uri.parse('about:blank'));
+    } catch (_) {
+      // The web view is gone already.
+    }
+  }
+
+  Future<void> _tell() async {
+    try {
+      await web.runJavaScript(chatHostScript(_onScreen));
+    } catch (_) {
+      // Still loading: it is told again when it says it is ready.
+    }
   }
 
   /// Hands the chat page's own frame the key, and empties the page's own
   /// storage: the token lives in the secure store and goes with logout(), so
   /// no copy of it or of the transcript is left in the web view.
   Future<void> _giveKey(String url) async {
-    if (!isChatPage(url, widget.env.apiBase, widget.env.appId)) return;
-    final script = chatBridgeScript(_key, widget.env.apiBase);
+    if (!isChatPage(url, env.apiBase, env.appId)) return;
+    final script = chatBridgeScript(_key, env.apiBase);
     if (script == null) return;
     try {
-      await _web.runJavaScript(script);
+      await web.runJavaScript(script);
     } catch (_) {
       // The page went away.
     }
@@ -1461,26 +1892,81 @@ class _ChatSheetState extends State<_ChatSheet> {
 
   Future<void> _emptyPageStorage() async {
     try {
-      await _web.runJavaScript('try{localStorage.clear()}catch(e){}');
+      await web.runJavaScript('try{localStorage.clear()}catch(e){}');
     } catch (_) {
       // The page went away.
     }
   }
 
+  /// The load ended. Android says so of a page that failed too.
+  Future<void> _finished(String url) async {
+    if (_gone || failed) return;
+    if (!ready) _readyTimer ??= Timer(chatReadyWait, _fail);
+    await _giveKey(url);
+  }
+
+  void _fail() {
+    if (_gone || failed) return;
+    _readyTimer?.cancel();
+    _readyTimer = null;
+    failed = true;
+    ready = false;
+    notifyListeners();
+    chat._pageFailed(this);
+  }
+
+  /// The address the web view is on, while that is this app's own chat page.
+  /// Only that page may speak, never another app's.
+  Future<String?> _chatPageNow() async {
+    if (_gone) return null;
+    final String? url;
+    try {
+      url = await web.currentUrl();
+    } catch (_) {
+      return null;
+    }
+    return !_gone && url != null && isChatPage(url, env.apiBase, env.appId) ? url : null;
+  }
+
+  /// A message without the key. The page is ready as soon as its own code
+  /// runs, often before the load is reported done and the key is given, so
+  /// that one message counts: all a frame could do with it is take the
+  /// spinner away.
+  void _unkeyed(String raw) {
+    if (parseHostMessage(raw) is ChatReadyMessage) unawaited(_isReady());
+  }
+
+  Future<void> _isReady() async {
+    final url = await _chatPageNow();
+    if (url == null) return;
+    _readyTimer?.cancel();
+    _readyTimer = null;
+    ready = true;
+    failed = false;
+    notifyListeners();
+    // The key first, so that what the page says next is heard; then whether
+    // it is on screen (a page still loading missed the first time).
+    await _giveKey(url);
+    if (!_gone) await _tell();
+  }
+
   Future<void> _received(String raw) async {
     final json = unkeyedMessage(raw, _key);
-    if (json == null || !mounted) return;
-    // Only this app's own chat page may speak, never another app's chat page.
-    final current = await _web.currentUrl();
-    if (!mounted || current == null || !isChatPage(current, widget.env.apiBase, widget.env.appId)) return;
-    switch (parseHostMessage(json)) {
-      case ChatTokenMessage(:final token):
-        widget.chat._onToken(token, widget.openedAt);
+    if (json == null || await _chatPageNow() == null) return;
+    final message = parseHostMessage(json);
+    // Out of sight it can be ready and hand over a key, nothing else.
+    if (!_onScreen && message is! ChatReadyMessage && message is! ChatTokenMessage) return;
+    switch (message) {
+      case ChatReadyMessage():
+        await _isReady();
+      case ChatTokenMessage(token: final key):
+        token = key;
+        chat._onToken(key, signOuts);
         unawaited(_emptyPageStorage());
       case ChatReadMessage():
-        widget.chat._onRead();
+        chat._onRead();
       case ChatCloseMessage():
-        widget.chat.close();
+        chat.close();
       case ChatLinkMessage(:final url):
         // A link the person tapped in a team message (links=post).
         final now = DateTime.now();
@@ -1496,6 +1982,55 @@ class _ChatSheetState extends State<_ChatSheet> {
         break;
     }
   }
+}
+
+/// The sheet behind the page, light and dark.
+const Color _sheetLight = Color(0xFFFFFFFF);
+const Color _sheetDark = Color(0xFF111214);
+
+class _ChatSheet extends StatefulWidget {
+  const _ChatSheet({required this.page, required this.chat});
+
+  final _ChatPage page;
+  final LiveChat chat;
+
+  @override
+  State<_ChatSheet> createState() => _ChatSheetState();
+}
+
+class _ChatSheetState extends State<_ChatSheet> {
+  /// This sheet's route, so the chat hears it went away however it went.
+  ModalRoute<Object?>? _route;
+
+  /// This sheet draws the web view. A web view can only be in one place.
+  bool _draws = false;
+  double _drag = 0;
+
+  bool get _dark => _phoneDark();
+
+  @override
+  void initState() {
+    super.initState();
+    final last = widget.page.sheet;
+    widget.page.sheet = this;
+    if (last == null) {
+      _draws = true;
+      return;
+    }
+    // Opened again while the last sheet still slides away with the web view in
+    // it: that one lets go of it first, and this one draws it a frame later.
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      last._letGo();
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted && identical(widget.page.sheet, this)) setState(() => _draws = true);
+      });
+      SchedulerBinding.instance.scheduleFrame();
+    });
+  }
+
+  void _letGo() {
+    if (mounted) setState(() => _draws = false);
+  }
 
   @override
   void didChangeDependencies() {
@@ -1505,7 +2040,7 @@ class _ChatSheetState extends State<_ChatSheet> {
 
   @override
   void dispose() {
-    unawaited(_emptyPageStorage());
+    if (identical(widget.page.sheet, this)) widget.page.sheet = null;
     // Later, outside the tree's teardown: a route removed with its navigator
     // never says it was popped.
     final route = _route;
@@ -1529,7 +2064,7 @@ class _ChatSheetState extends State<_ChatSheet> {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final background = _dark ? const Color(0xFF111214) : const Color(0xFFFFFFFF);
+    final background = _dark ? _sheetDark : _sheetLight;
     final handle = _dark ? const Color(0x55FFFFFF) : const Color(0x33000000);
     return Padding(
       padding: EdgeInsets.only(top: media.padding.top + 12),
@@ -1544,7 +2079,17 @@ class _ChatSheetState extends State<_ChatSheet> {
               padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
               child: Stack(
                 children: [
-                  Positioned.fill(child: WebViewWidget(controller: _web)),
+                  if (_draws) Positioned.fill(child: WebViewWidget(controller: widget.page.web)),
+                  // Never a blank sheet (4.20.0): the phone's own spinner until
+                  // the page says it is there, also while it is tried again.
+                  Positioned.fill(
+                    child: AnimatedBuilder(
+                      animation: widget.page,
+                      builder: (context, _) => widget.page.ready && _draws
+                          ? const SizedBox.shrink()
+                          : ColoredBox(color: background, child: Center(child: _ChatSpinner(dark: _dark))),
+                    ),
+                  ),
                   // The handle the page leaves room for (sheet=1): pull it
                   // down to close.
                   Positioned(
@@ -1575,6 +2120,23 @@ class _ChatSheetState extends State<_ChatSheet> {
   }
 }
 
+/// The phone's own spinner, in a grey that reads on the sheet.
+class _ChatSpinner extends StatelessWidget {
+  const _ChatSpinner({required this.dark});
+
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = dark ? const Color(0xFF98989F) : const Color(0xFF8A8A8E);
+    if (!Platform.isAndroid) return CupertinoActivityIndicator(radius: 13, color: color);
+    return SizedBox.square(
+      dimension: 32,
+      child: CircularProgressIndicator(strokeWidth: 3, valueColor: AlwaysStoppedAnimation<Color>(color)),
+    );
+  }
+}
+
 // ── The bubble ───────────────────────────────────────────────────────────
 
 /// The floating chat bubble over your app (4.15.4). Place it once, around
@@ -1591,6 +2153,10 @@ class _ChatSheetState extends State<_ChatSheet> {
 /// it was left. Hidden while the business has the chat off for this app, on
 /// screens its page rules leave out (matched against the name you pass to
 /// `Affiliateo.page`), and while the chat is open.
+///
+/// Since 4.20.0 it may say something beside its icon until the person first
+/// opens the chat on this phone: your words from the dashboard, or the ones
+/// set with `Affiliateo.setChatBubbleLabel`.
 ///
 /// Since 4.19.0 the person can hide it: they hold it still for a second, it
 /// rocks and shows a red X, and a tap on the X hides it on this phone until
@@ -1693,8 +2259,12 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
   /// looks after each frame (frames run while a sheet opens or closes).
   ModalRoute<Object?>? _cover;
 
-  /// Where the person left it: its distance from the right and bottom edges.
+  /// Where the person left it: the CIRCLE's distance from the right and bottom
+  /// edges, also while the bubble is a pill (4.20.0), which hangs on it.
   Offset? _dragged;
+
+  /// The bubble's own, while it is being dragged.
+  Offset? _dragging;
   Offset _start = Offset.zero;
   Offset _moved = Offset.zero;
   bool _moving = false;
@@ -1722,6 +2292,7 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
         size: widget.size,
         // This widget's own time first, then setChatBubbleWiggle's.
         wiggleSeconds: widget.wiggleSeconds ?? _chat.codeWiggle,
+        label: _chat.codeLabel,
       );
 
   NavigatorState? _findNavigator() =>
@@ -1946,17 +2517,32 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
           ? screen.height - size - margin - insets.top
           : margin + insets.bottom + widget.bottomPadding,
     );
+    final language = _deviceLanguage();
+    // With words (4.20.0) the bubble is a pill as tall as the circle, as wide
+    // as they are and never wider than the window.
+    final own = bubbleLabel(bubble, language, opened: _chat.openedBefore);
+    final rtl = labelReadsRight(language);
+    final width = own.isEmpty ? size : _pillWidth(own, size: size, most: pillMaxWidth(screen.width, margin: margin), rtl: rtl);
     Offset clamp(Offset p) => Offset(
-          p.dx.clamp(insets.right + 8, max(insets.right + 8, screen.width - size - insets.left - 8)).toDouble(),
-          p.dy
-              .clamp(insets.bottom + 8 + widget.bottomPadding,
-                  max(insets.bottom + 8 + widget.bottomPadding, screen.height - size - insets.top - 8))
-              .toDouble(),
+          clampBubble(p.dx, length: width, screen: screen.width, near: insets.right, far: insets.left),
+          clampBubble(p.dy,
+              length: size, screen: screen.height, near: insets.bottom + widget.bottomPadding, far: insets.top),
         );
-    final pos = clamp(_dragged ?? corner);
-    final words = chatWords(_deviceLanguage());
-    final label = state.unread > 0 ? words[2].replaceAll('{n}', '${state.unread}') : words[0];
-    final hideWords = hideBubbleWords(_deviceLanguage());
+    // The circle's place, then the bubble's own.
+    final circle = _dragged ?? corner;
+    final pos = clamp(
+      (_moving ? _dragging : null) ??
+          Offset(bubbleRight(circle.dx, size: size, width: width, screenWidth: screen.width), circle.dy),
+    );
+    // The other way, for a bubble let go at [p].
+    Offset circleAt(Offset p) =>
+        Offset(circleRight(p.dx, size: size, width: width, screenWidth: screen.width), p.dy);
+    final share = turnShare(size, width);
+    final words = chatWords(language);
+    final label = state.unread > 0
+        ? words[2].replaceAll('{n}', '${state.unread}')
+        : (own.isEmpty ? words[0] : own);
+    final hideWords = hideBubbleWords(language);
     final reduceMotion = _reduceMotion(media);
     // The wiggle (4.17.0): every so many seconds the bubble does one short
     // wiggle and rests (chat_rules.dart mayWiggle says when). 0 holds still.
@@ -1969,7 +2555,7 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
       reduceMotion: reduceMotion,
       hideMode: _hideMode,
     );
-    // The X's touch target reaches this far past the circle's top and left
+    // The X's touch target reaches this far past the bubble's top and left
     // edges (4.19.0), so the box under the bubble has that much more room
     // there. Nothing in that room takes a touch but the X.
     const reach = (hideXTarget - hideXSize) / 2 - hideXOffset;
@@ -1977,88 +2563,106 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
     return Positioned(
       right: pos.dx,
       bottom: pos.dy,
-      // Hide mode rocks the whole bubble, the X with it, around the circle's center.
-      child: _ChatJiggle(
-        on: _hideMode && !reduceMotion,
-        origin: Offset(-size / 2, -size / 2),
-        child: SizedBox(
-          width: size + reach,
-          height: size + reach,
-          child: Stack(
-            clipBehavior: Clip.none,
-            textDirection: TextDirection.ltr,
-            children: [
-              Positioned(
-                right: 0,
-                bottom: 0,
-                child: Semantics(
-                  container: true,
-                  button: true,
-                  label: label,
-                  excludeSemantics: true,
-                  // A screen reader hides it at once, with no hold (4.19.0).
-                  customSemanticsActions: {CustomSemanticsAction(label: hideWords): _hideNow},
-                  child: Listener(
-                    onPointerDown: _bubbleDown,
-                    // Hold to hide (4.19.0): wins only when the finger stays
-                    // within the touch slop for the whole second. Moving past
-                    // it first is a drag and lifting first is a tap, as before.
-                    child: RawGestureDetector(
-                      gestures: <Type, GestureRecognizerFactory>{
-                        LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-                          () => LongPressGestureRecognizer(duration: holdToHideDuration, debugOwner: this),
-                          (recognizer) => recognizer.onLongPressStart = (_) => _holdDone(),
-                        ),
-                      },
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () {
-                          if (!_spentTouch) _open();
+      // On screen from here on: the chat page may be loaded ahead (4.20.0).
+      child: _BubbleOnScreen(
+        chat: _chat,
+        // Hide mode rocks the whole bubble, the X with it, around the bubble's center.
+        child: _ChatJiggle(
+          on: _hideMode && !reduceMotion,
+          origin: Offset(-width / 2, -size / 2),
+          share: share,
+          child: SizedBox(
+            width: width + reach,
+            height: size + reach,
+            child: Stack(
+              clipBehavior: Clip.none,
+              textDirection: TextDirection.ltr,
+              children: [
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: Semantics(
+                    container: true,
+                    button: true,
+                    label: label,
+                    excludeSemantics: true,
+                    // A screen reader hides it at once, with no hold (4.19.0).
+                    customSemanticsActions: {CustomSemanticsAction(label: hideWords): _hideNow},
+                    child: Listener(
+                      onPointerDown: _bubbleDown,
+                      // Hold to hide (4.19.0): wins only when the finger stays
+                      // within the touch slop for the whole second. Moving past
+                      // it first is a drag and lifting first is a tap, as before.
+                      child: RawGestureDetector(
+                        gestures: <Type, GestureRecognizerFactory>{
+                          LongPressGestureRecognizer: GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                            () => LongPressGestureRecognizer(duration: holdToHideDuration, debugOwner: this),
+                            (recognizer) => recognizer.onLongPressStart = (_) => _holdDone(),
+                          ),
                         },
-                        onPanStart: (_) {
-                          if (_spentTouch) return;
-                          _start = pos;
-                          _moved = Offset.zero;
-                          _moving = false;
-                        },
-                        onPanUpdate: (d) {
-                          if (_spentTouch) return;
-                          _moved += d.delta;
-                          if (!_moving && _moved.dx.abs() + _moved.dy.abs() < 6) return;
-                          // A bubble being dragged holds still (the rebuild rests its wiggle).
-                          _moving = true;
-                          setState(() => _dragged = clamp(Offset(_start.dx - _moved.dx, _start.dy - _moved.dy)));
-                        },
-                        onPanEnd: (_) {
-                          if (_spentTouch) return;
-                          if (!_moving) {
-                            _open();
-                            return;
-                          }
-                          // Let go: it may wiggle again, a full wait from now.
-                          setState(() => _moving = false);
-                          final at = _dragged;
-                          if (appId != null && at != null) {
-                            unawaited(
-                                _prefs().then((p) => p?.setString(_posKey(appId), jsonEncode({'x': at.dx, 'y': at.dy}))));
-                          }
-                        },
-                        onPanCancel: () {
-                          if (_moving) setState(() => _moving = false);
-                        },
-                        // The whole bubble moves as one piece: the red number and the
-                        // green dot are part of the drawing.
-                        child: _ChatWiggle(
-                          seconds: wiggles ? bubble.wiggleSeconds : 0,
-                          child: CustomPaint(
-                            size: Size.square(size),
-                            painter: _BubblePainter(
-                              color: _colorOf(bubble.color),
-                              iconColor: _colorOf(bubble.iconColor),
-                              glass: bubble.style == AffiliateoChatBubbleStyle.glass,
-                              badge: badgeText(state.unread),
-                              // The X takes the green dot's corner in hide mode.
-                              online: state.online && !_hideMode,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            if (!_spentTouch) _open();
+                          },
+                          onPanStart: (_) {
+                            if (_spentTouch) return;
+                            _start = pos;
+                            _moved = Offset.zero;
+                            _moving = false;
+                            _dragging = null;
+                          },
+                          onPanUpdate: (d) {
+                            if (_spentTouch) return;
+                            _moved += d.delta;
+                            if (!_moving && _moved.dx.abs() + _moved.dy.abs() < 6) return;
+                            // A bubble being dragged holds still (the rebuild rests its wiggle).
+                            _moving = true;
+                            setState(() => _dragging = clamp(Offset(_start.dx - _moved.dx, _start.dy - _moved.dy)));
+                          },
+                          onPanEnd: (_) {
+                            if (_spentTouch) return;
+                            if (!_moving) {
+                              _open();
+                              return;
+                            }
+                            // Let go: it may wiggle again, a full wait from now. The
+                            // pill's side is picked again by its middle, and the
+                            // circle at that end of it is the place kept.
+                            final at = circleAt(_dragging ?? pos);
+                            setState(() {
+                              _moving = false;
+                              _dragged = at;
+                            });
+                            if (appId != null) {
+                              unawaited(
+                                  _prefs().then((p) => p?.setString(_posKey(appId), jsonEncode({'x': at.dx, 'y': at.dy}))));
+                            }
+                          },
+                          onPanCancel: () {
+                            if (!_moving) return;
+                            setState(() {
+                              _moving = false;
+                              _dragged = circleAt(_dragging ?? pos);
+                            });
+                          },
+                          // The whole bubble moves as one piece: the red number and the
+                          // green dot are part of the drawing.
+                          child: _ChatWiggle(
+                            seconds: wiggles ? bubble.wiggleSeconds : 0,
+                            share: share,
+                            child: CustomPaint(
+                              size: Size(width, size),
+                              painter: _BubblePainter(
+                                color: _colorOf(bubble.color),
+                                iconColor: _colorOf(bubble.iconColor),
+                                glass: bubble.style == AffiliateoChatBubbleStyle.glass,
+                                badge: badgeText(state.unread),
+                                // The X takes the green dot's corner in hide mode.
+                                online: state.online && !_hideMode,
+                                words: own,
+                                rtl: rtl,
+                              ),
                             ),
                           ),
                         ),
@@ -2066,36 +2670,36 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
                     ),
                   ),
                 ),
-              ),
-              // The X (4.19.0): its square at (-3, -3) from the circle's
-              // top-left, in a 36-point target. Over the circle, so it wins
-              // a touch where the two meet.
-              if (_hideMode)
-                Positioned(
-                  left: 0,
-                  top: 0,
-                  child: Semantics(
-                    container: true,
-                    button: true,
-                    label: hideWords,
-                    excludeSemantics: true,
-                    onTap: _hideNow,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
+                // The X (4.19.0): its square at (-3, -3) from the bubble's
+                // top-left, in a 36-point target. Over the bubble, so it wins
+                // a touch where the two meet.
+                if (_hideMode)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    child: Semantics(
+                      container: true,
+                      button: true,
+                      label: hideWords,
+                      excludeSemantics: true,
                       onTap: _hideNow,
-                      child: SizedBox.square(
-                        dimension: hideXTarget,
-                        child: Center(
-                          child: CustomPaint(
-                            size: const Size.square(hideXSize),
-                            painter: _HideXPainter(border: BadgeMetrics(size).border),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _hideNow,
+                        child: SizedBox.square(
+                          dimension: hideXTarget,
+                          child: Center(
+                            child: CustomPaint(
+                              size: const Size.square(hideXSize),
+                              painter: _HideXPainter(border: BadgeMetrics(size).border),
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -2103,18 +2707,72 @@ class _AffiliateoChatState extends State<AffiliateoChat> {
   }
 }
 
+/// The bubble's words on one line (4.20.0), laid out in at most [room] points:
+/// longer ones end in an ellipsis. Sized with the circle, never with the
+/// phone's text size.
+TextPainter _wordsPainter(String words, {required double size, required double room, required bool rtl, Color? color}) =>
+    TextPainter(
+      text: TextSpan(
+        text: words,
+        style: TextStyle(color: color, fontSize: PillMetrics(size).font, fontWeight: FontWeight.w600),
+      ),
+      textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+      maxLines: 1,
+      ellipsis: '\u2026',
+    )..layout(maxWidth: max(0, room));
+
+/// The pill's width with these words, [most] at most.
+double _pillWidth(String words, {required double size, required double most, required bool rtl}) {
+  final around = PillMetrics(size).around;
+  final painter = _wordsPainter(words, size: size, room: most - around, rtl: rtl);
+  final width = min(most, around + painter.width.ceilToDouble());
+  painter.dispose();
+  return max(size, width);
+}
+
+/// Tells the chat that the bubble is on screen, for as long as it is (4.20.0).
+class _BubbleOnScreen extends StatefulWidget {
+  const _BubbleOnScreen({required this.chat, required this.child});
+
+  final LiveChat chat;
+  final Widget child;
+
+  @override
+  State<_BubbleOnScreen> createState() => _BubbleOnScreenState();
+}
+
+class _BubbleOnScreenState extends State<_BubbleOnScreen> {
+  @override
+  void initState() {
+    super.initState();
+    widget.chat.bubbleShown();
+  }
+
+  @override
+  void dispose() {
+    widget.chat.bubbleGone();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 /// Hide mode's rock (4.19.0): the whole bubble, its X included, turns between
-/// -2.5 and +2.5 degrees around the circle's center, one swing every 130 ms
-/// with ease-in-out, back and forth while [on]. It starts from level, and is
-/// level again at once when [on] goes false. The same rhythm as the Affiliateo
+/// -2.5 and +2.5 degrees (a pill less, [share]) around the bubble's center, one
+/// swing every 130 ms with ease-in-out, back and forth while [on]. It starts
+/// from level, and is level again at once when [on] goes false. The same rhythm as the Affiliateo
 /// app's revenue cards in edit mode (chat_rules.dart jiggleAngle).
 class _ChatJiggle extends StatefulWidget {
-  const _ChatJiggle({required this.on, required this.origin, required this.child});
+  const _ChatJiggle({required this.on, required this.origin, required this.share, required this.child});
 
   final bool on;
 
   /// The center of the turn, from the box's bottom-right corner.
   final Offset origin;
+
+  /// How much of the turn a bubble this wide takes (chat_rules.dart turnShare).
+  final double share;
   final Widget child;
 
   @override
@@ -2158,7 +2816,7 @@ class _ChatJiggleState extends State<_ChatJiggle> with SingleTickerProviderState
       animation: _swing,
       child: widget.child,
       builder: (context, child) => Transform.rotate(
-        angle: widget.on ? jiggleAngle(Curves.easeInOut.transform(_swing.value)) * pi / 180 : 0,
+        angle: widget.on ? jiggleAngle(Curves.easeInOut.transform(_swing.value)) * widget.share * pi / 180 : 0,
         alignment: Alignment.bottomRight,
         origin: widget.origin,
         child: child,
@@ -2209,11 +2867,14 @@ class _HideXPainter extends CustomPainter {
 /// smooth curve, never a few steps. The first wiggle comes a full wait after
 /// the bubble shows. With [seconds] 0 (hidden, dragged, the chat open, the
 /// app at the back, Reduce Motion) a wiggle under way is cut back to rest at
-/// once.
+/// once. A pill (4.20.0) turns less, by [share], and grows the same.
 class _ChatWiggle extends StatefulWidget {
-  const _ChatWiggle({required this.seconds, required this.child});
+  const _ChatWiggle({required this.seconds, required this.share, required this.child});
 
   final int seconds;
+
+  /// How much of the turn a bubble this wide takes (chat_rules.dart turnShare).
+  final double share;
   final Widget child;
 
   @override
@@ -2267,7 +2928,7 @@ class _ChatWiggleState extends State<_ChatWiggle> with SingleTickerProviderState
       builder: (context, child) {
         final p = _turn.value;
         return Transform.rotate(
-          angle: wiggleAngle(p) * pi / 180,
+          angle: wiggleAngle(p) * widget.share * pi / 180,
           child: Transform.scale(scale: wiggleScale(p), child: child),
         );
       },
@@ -2511,12 +3172,57 @@ class _GlyphPainter extends CustomPainter {
   bool shouldRepaint(_GlyphPainter old) => old.color != color;
 }
 
+/// Where the red number and the green dot sit on a bubble, and the gaps
+/// around them (4.20.0). The gap is the badge's outer shape, where its white
+/// ring used to be: the bubble is cut out there, so the app behind it shows
+/// through, and the badge itself is drawn smaller by the ring on each side.
+@visibleForTesting
+class BubbleBadges {
+  /// [size] is the bubble's (a pill is wider than tall: the badges sit at its
+  /// own corners), [number] the width of the red number's text (null for no
+  /// number), [online] whether the green dot shows.
+  BubbleBadges(Size size, {required double? number, required bool online}) {
+    final m = BadgeMetrics(size.height);
+    if (number != null) {
+      final width = max(m.pillHeight, number + m.pillPadding * 2 + m.border * 2);
+      final gap = RRect.fromRectAndRadius(
+        Rect.fromLTWH(size.width + m.pillOffset - width, -m.pillOffset, width, m.pillHeight),
+        Radius.circular(m.pillHeight / 2),
+      );
+      numberGap = gap;
+      numberPill = gap.deflate(m.border);
+    }
+    if (online) {
+      final gap = Rect.fromLTWH(-m.dotOffset, -m.dotOffset, m.dot, m.dot);
+      dotGap = gap;
+      dot = gap.deflate(m.border);
+    }
+  }
+
+  RRect? numberGap;
+  RRect? numberPill;
+  Rect? dotGap;
+  Rect? dot;
+
+  /// [shape] with the gaps cut out.
+  Path cut(Path shape) {
+    var left = shape;
+    final number = numberGap;
+    if (number != null) left = Path.combine(PathOperation.difference, left, Path()..addRRect(number));
+    final online = dotGap;
+    if (online != null) left = Path.combine(PathOperation.difference, left, Path()..addOval(online));
+    return left;
+  }
+}
+
 /// The bubble as the website and the other SDKs draw it: solid is the color
 /// with light from the top left and a shadow in its own color; glass is the
 /// color at 60%, light from the top, a fine white edge and a soft dark
-/// shadow. The speech bubble is the icon color. The red number (or the green
-/// dot while someone is online) sits on its edge, sized with the circle and
-/// never with the font setting.
+/// shadow. The speech bubble is the icon color, and with [words] (4.20.0) the
+/// same look covers a pill: the icon, then the words, the other way around in
+/// Arabic ([rtl]). The red number and the green dot (while someone is online)
+/// sit on its edge, each in a gap the bubble is cut out for ([BubbleBadges]),
+/// sized with the circle and never with the font setting.
 class _BubblePainter extends CustomPainter {
   _BubblePainter({
     required this.color,
@@ -2524,6 +3230,8 @@ class _BubblePainter extends CustomPainter {
     required this.glass,
     required this.badge,
     required this.online,
+    required this.words,
+    required this.rtl,
   });
 
   final Color color;
@@ -2532,33 +3240,50 @@ class _BubblePainter extends CustomPainter {
   final String? badge;
   final bool online;
 
+  /// '' for none: the circle.
+  final String words;
+  final bool rtl;
+
   static int _r(Color c) => (c.value >> 16) & 0xFF; // ignore: deprecated_member_use
   static int _g(Color c) => (c.value >> 8) & 0xFF; // ignore: deprecated_member_use
   static int _b(Color c) => c.value & 0xFF; // ignore: deprecated_member_use
 
   @override
   void paint(Canvas canvas, Size size) {
-    final s = size.width;
-    final r = s / 2;
-    final center = Offset(r, r);
-    final circle = Path()..addOval(Rect.fromCircle(center: center, radius: r));
+    final s = size.height;
+    final box = Offset.zero & size;
+    final shape = RRect.fromRectAndRadius(box, Radius.circular(s / 2));
 
-    canvas.drawShadow(circle, glass ? const Color(0x2E000000) : color.withAlpha(0x59), 4, false);
+    final m = BadgeMetrics(s);
+    final text = badge;
+    final number = text == null
+        ? null
+        : (TextPainter(
+            text: TextSpan(
+              text: text,
+              style: TextStyle(color: const Color(0xFFFFFFFF), fontSize: m.pillFont, fontWeight: FontWeight.w700),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout());
+    final badges = BubbleBadges(size, number: number?.width, online: online);
+
+    // The bubble and its shadow, everywhere but in the gaps.
+    canvas.save();
+    canvas.clipPath(badges.cut(Path()..addRect(box.inflate(s))));
+    canvas.drawShadow(Path()..addRRect(shape), glass ? const Color(0x2E000000) : color.withAlpha(0x59), 4, false);
     if (glass) {
-      canvas.drawCircle(center, r, Paint()..color = Color.fromARGB(150, _r(color), _g(color), _b(color)));
-      canvas.drawCircle(
-        center,
-        r,
+      canvas.drawRRect(shape, Paint()..color = Color.fromARGB(150, _r(color), _g(color), _b(color)));
+      canvas.drawRRect(
+        shape,
         Paint()
           ..shader = const LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: [Color(0x5AFFFFFF), Color(0x00FFFFFF)],
-          ).createShader(Offset.zero & size),
+          ).createShader(box),
       );
-      canvas.drawCircle(
-        center,
-        r - 0.5,
+      canvas.drawRRect(
+        shape.deflate(0.5),
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1
@@ -2568,75 +3293,57 @@ class _BubblePainter extends CustomPainter {
       // color-mix(in oklab, color 55%, white), close enough in plain RGB.
       int light(int c) => (c * 0.55 + 255 * 0.45).round();
       final lighter = Color.fromARGB(255, light(_r(color)), light(_g(color)), light(_b(color)));
-      canvas.drawCircle(
-        center,
-        r,
+      canvas.drawRRect(
+        shape,
         Paint()
           ..shader = LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
             colors: [lighter, color],
-          ).createShader(Offset.zero & size),
+          ).createShader(box),
       );
     }
-    canvas.drawPath(_speechBubble(s), Paint()..color = iconColor);
+    canvas.restore();
 
-    final m = BadgeMetrics(s);
-    final text = badge;
-    if (text != null) {
-      final painter = TextPainter(
-        text: TextSpan(
-          text: text,
-          style: TextStyle(color: const Color(0xFFFFFFFF), fontSize: m.pillFont, fontWeight: FontWeight.w700),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      final width = max(m.pillHeight, painter.width + m.pillPadding * 2 + m.border * 2);
-      final pill = RRect.fromRectAndRadius(
-        Rect.fromLTWH(s + m.pillOffset - width, -m.pillOffset, width, m.pillHeight),
-        Radius.circular(m.pillHeight / 2),
-      );
-      canvas.drawRRect(pill, Paint()..color = const Color(0xFFEF4444));
-      canvas.drawRRect(
-        pill.deflate(m.border / 2),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = m.border
-          ..color = const Color(0xFFFFFFFF),
-      );
-      painter.paint(
-        canvas,
-        Offset(pill.left + (width - painter.width) / 2, pill.top + (m.pillHeight - painter.height) / 2),
-      );
-    } else if (online) {
-      final dotCenter = Offset(-m.dotOffset + m.dot / 2, -m.dotOffset + m.dot / 2);
-      canvas.drawCircle(dotCenter, m.dot / 2, Paint()..color = const Color(0xFF22C55E));
-      canvas.drawCircle(
-        dotCenter,
-        m.dot / 2 - m.border / 2,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = m.border
-          ..color = const Color(0xFFFFFFFF),
-      );
+    if (words.isEmpty) {
+      canvas.drawPath(_speechBubble(s), Paint()..color = iconColor);
+    } else {
+      final pill = PillMetrics(s);
+      // Half a point more than they need: never an ellipsis from rounding.
+      final line = _wordsPainter(words, size: s, room: size.width - pill.around + 0.5, rtl: rtl, color: iconColor);
+      final iconAt = rtl ? size.width - pill.before - pill.icon : pill.before;
+      final wordsAt = rtl ? iconAt - pill.gap - line.width : iconAt + pill.icon + pill.gap;
+      canvas.drawPath(_icon(Offset(iconAt, (s - pill.icon) / 2), pill.icon), Paint()..color = iconColor);
+      line.paint(canvas, Offset(wordsAt, (s - line.height) / 2));
     }
+
+    final numberPill = badges.numberPill;
+    if (number != null && numberPill != null) {
+      canvas.drawRRect(numberPill, Paint()..color = const Color(0xFFEF4444));
+      number.paint(canvas, numberPill.center - Offset(number.width / 2, number.height / 2));
+    }
+    final dot = badges.dot;
+    if (dot != null) canvas.drawOval(dot, Paint()..color = const Color(0xFF22C55E));
   }
 
   /// The website bubble's speech bubble (public/chat.js, a 24-point drawing)
   /// filling 60% of a circle of [size].
-  static Path _speechBubble(double size) {
-    final scale = size * 0.6 / 24;
-    final inset = size * 0.2;
-    double p(double v) => inset + v * scale;
+  static Path _speechBubble(double size) => _icon(Offset(size * 0.2, size * 0.2), size * 0.6);
+
+  /// The same drawing in a square of [side] points at [at].
+  static Path _icon(Offset at, double side) {
+    final scale = side / 24;
+    double x(double v) => at.dx + v * scale;
+    double y(double v) => at.dy + v * scale;
     return Path()
-      ..moveTo(p(12), p(2.5))
-      ..cubicTo(p(17.25), p(2.5), p(21.5), p(6.4), p(21.5), p(11.25))
-      ..cubicTo(p(21.5), p(16.1), p(17.25), p(20), p(12), p(20))
-      ..cubicTo(p(10.9), p(20), p(9.85), p(19.83), p(8.87), p(19.52))
-      ..cubicTo(p(7.3), p(20.9), p(5.2), p(21.55), p(3.05), p(21.45))
-      ..cubicTo(p(4.35), p(20.55), p(5.2), p(19.3), p(5.45), p(17.85))
-      ..cubicTo(p(3.6), p(16.25), p(2.5), p(13.87), p(2.5), p(11.25))
-      ..cubicTo(p(2.5), p(6.4), p(6.75), p(2.5), p(12), p(2.5))
+      ..moveTo(x(12), y(2.5))
+      ..cubicTo(x(17.25), y(2.5), x(21.5), y(6.4), x(21.5), y(11.25))
+      ..cubicTo(x(21.5), y(16.1), x(17.25), y(20), x(12), y(20))
+      ..cubicTo(x(10.9), y(20), x(9.85), y(19.83), x(8.87), y(19.52))
+      ..cubicTo(x(7.3), y(20.9), x(5.2), y(21.55), x(3.05), y(21.45))
+      ..cubicTo(x(4.35), y(20.55), x(5.2), y(19.3), x(5.45), y(17.85))
+      ..cubicTo(x(3.6), y(16.25), x(2.5), y(13.87), x(2.5), y(11.25))
+      ..cubicTo(x(2.5), y(6.4), x(6.75), y(2.5), x(12), y(2.5))
       ..close();
   }
 
@@ -2646,5 +3353,7 @@ class _BubblePainter extends CustomPainter {
       old.iconColor != iconColor ||
       old.glass != glass ||
       old.badge != badge ||
-      old.online != online;
+      old.online != online ||
+      old.words != words ||
+      old.rtl != rtl;
 }

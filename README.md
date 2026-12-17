@@ -11,7 +11,7 @@ dependencies:
   affiliateo:
     git:
       url: https://github.com/affiliateo/affiliateo-flutter
-      ref: 4.19.0
+      ref: 4.20.0
 ```
 
 Then run `flutter pub get`.
@@ -436,14 +436,14 @@ MaterialApp(
 )
 ```
 
-Tap the bubble to open the chat; press and move it to drag it, and it
-remembers where it was left. It shows the red unread number, and a green dot
-while someone on your team is online. Switching the chat off in your
-dashboard, or someone on your team going online or offline, reaches it at once
-while the app is open. Nothing shows until you place
-`AffiliateoChat` or call `openChat()` (an app should not grow a feature its
-store reviewer never saw), nor while the chat is off for the app in your
-dashboard.
+Tap the bubble to open the chat; press and move it to drag it, and it remembers
+where it was left. It shows the red unread number, and a green dot while
+someone on your team is online, also beside the number; the bubble is cut out
+around both, so your app shows through the gap (4.20.0). Switching the chat off
+in your dashboard, or someone on your team going online or offline, reaches it
+at once while the app is open. Nothing shows until you place `AffiliateoChat`
+or call `openChat()` (an app should not grow a feature its store reviewer never
+saw), nor while the chat is off for the app in your dashboard.
 
 **Your own button** instead of the bubble (or beside it):
 
@@ -493,6 +493,18 @@ It only wiggles while the bubble is on screen, the chat is closed and the app
 is in front, never while it is being dragged, and never on a phone with
 Reduce Motion on (Android: "Remove animations").
 
+**Words on the bubble (4.20.0).** Until a person opens the chat for the first
+time on their phone, the bubble can say something beside its icon, like "Chat
+with us". Once they have opened it, it is the round bubble for good. You write
+the words in the Live Chat settings of your dashboard, also per language. Or
+set your own in code, up to 24 characters, so pass your app's own translation:
+
+```dart
+Affiliateo.setChatBubbleLabel('Need help?');
+Affiliateo.setChatBubbleLabel('');    // no words: always the round bubble
+Affiliateo.setChatBubbleLabel(null);  // back to the dashboard's
+```
+
 The bubble is for your app's pages: sheets, dialogs and full-screen pop-ups
 (`fullscreenDialog: true`) cover it, on your main navigator or a tab's own
 navigator, and it's back once they have closed. Pass `visible: false` to hide
@@ -530,14 +542,17 @@ While the hide is remembered no bubble shows; `openChat()` and
 `visible: false` and `logout()` never touch it.
 
 **How it works.** The chat is Affiliateo's hosted chat page in a sheet over
-your app, the same page the website bubble and the other SDKs open. The
-person's key to their conversation lives in the phone's secure store (the
-Keychain on iPhone, the Keystore on Android), on this phone only. `logout()`,
-`reset()` and a different user signing in drop it, so the next person on the
-phone starts a new conversation. The sheet loads only your app's own chat
-page, and a link opens in the browser only when the person taps it in a
-message from your team. The device, visitor and user ids go to your inbox as
-labels, and are left out while the person has opted out of tracking.
+your app, the same page the website bubble and the other SDKs open. It opens at
+once (4.20.0): the page is loaded out of sight once the bubble has been on
+screen for a moment and kept when the chat closes, until `logout()` or anything
+it was made with changes. The person's key to their conversation lives in the
+phone's secure store (the Keychain on iPhone, the Keystore on Android), on this
+phone only. `logout()`, `reset()` and a different user signing in drop it, so
+the next person on the phone starts a new conversation. The sheet loads only
+your app's own chat page, and a link opens in the browser only when the person
+taps it in a message from your team. The device, visitor and user ids go to
+your inbox as labels, and are left out while the person has opted out of
+tracking.
 
 ### Notifications (4.17.0)
 

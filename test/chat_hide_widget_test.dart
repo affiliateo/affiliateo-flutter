@@ -65,6 +65,9 @@ class _FakeNavigationDelegate extends PlatformNavigationDelegate {
 
   @override
   Future<void> setOnPageFinished(PageEventCallback onPageFinished) async {}
+
+  @override
+  Future<void> setOnWebResourceError(WebResourceErrorCallback onWebResourceError) async {}
 }
 
 class _FakeWebViewWidget extends PlatformWebViewWidget {

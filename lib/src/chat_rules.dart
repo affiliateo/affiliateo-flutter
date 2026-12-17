@@ -30,6 +30,8 @@ class ChatBubbleConfig {
     this.iconColor = defaultIconColor,
     this.style = AffiliateoChatBubbleStyle.solid,
     this.wiggleSeconds = 0,
+    this.label,
+    this.labels = const <String, String>{},
   });
 
   static const String defaultColor = '#1754d8';
@@ -56,6 +58,15 @@ class ChatBubbleConfig {
   /// Seconds between two wiggles of the bubble (4.17.0); 0 is no wiggle.
   final int wiggleSeconds;
 
+  /// The words on the bubble (4.20.0), null for none.
+  final String? label;
+
+  /// The same in the other languages the owner wrote them in, by two-letter
+  /// language.
+  final Map<String, String> labels;
+
+  /// [label] is the app's own words: they take the place of the owner's in
+  /// every language ('' is no words).
   ChatBubbleConfig copyWith({
     AffiliateoChatCorner? corner,
     double? size,
@@ -64,6 +75,7 @@ class ChatBubbleConfig {
     String? iconColor,
     AffiliateoChatBubbleStyle? style,
     int? wiggleSeconds,
+    String? label,
   }) {
     return ChatBubbleConfig(
       corner: corner ?? this.corner,
@@ -76,6 +88,8 @@ class ChatBubbleConfig {
       iconColor: iconColor ?? this.iconColor,
       style: style ?? this.style,
       wiggleSeconds: wiggleSeconds ?? this.wiggleSeconds,
+      label: label ?? this.label,
+      labels: label == null ? labels : const <String, String>{},
     );
   }
 }
@@ -206,6 +220,208 @@ String chatHiddenKey(String appId) => 'affiliateo_chat_hidden_$appId';
 bool bubbleHiddenByUser({required bool remembered, required bool read, required bool configured}) =>
     remembered || (configured && !read);
 
+// ── Words on the bubble (4.20.0): the same rules in every Affiliateo SDK ──
+//
+// "Chat with us" beside the icon until the chat is first opened on this
+// phone, then the bubble is the circle it always was, for good. With words it
+// is a pill as tall as the circle.
+
+/// The most characters of the words the bubble shows.
+const int bubbleLabelMax = 24;
+
+/// The words as the bubble says them: one line, trimmed, at most
+/// [bubbleLabelMax] characters, never cut through the middle of an emoji; ''
+/// for none.
+String bubbleLabelText(Object? value) {
+  if (value is! String) return '';
+  final line = value.replaceAll(RegExp(r'\s+'), ' ').trim();
+  final characters = line.runes;
+  return characters.length <= bubbleLabelMax ? line : String.fromCharCodes(characters.take(bubbleLabelMax)).trim();
+}
+
+/// The words on the bubble, '' for none (the circle): the app's own (already
+/// over the dashboard's, [applyChatLook]), else the owner's in the phone's
+/// language, else the owner's. None once the chat was [opened] on this phone
+/// (a phone that holds a thread's key has opened it).
+String bubbleLabel(ChatBubbleConfig bubble, String? language, {required bool opened}) {
+  if (opened) return '';
+  final own = bubbleLabelText(bubble.labels[_languageCode(language)]);
+  return own.isNotEmpty ? own : bubbleLabelText(bubble.label);
+}
+
+/// Whether the phone's language puts the icon on the right of the words.
+bool labelReadsRight(String? language) => _languageCode(language) == 'ar';
+
+/// Where the phone remembers that the chat was opened on it, next to the
+/// bubble's dragged place.
+String chatOpenedKey(String appId) => 'affiliateo_chat_opened_$appId';
+
+/// The pill for a circle of [size] points: the icon's box, the room before
+/// it, between it and the words and after them, and the words' size (16 at 56).
+class PillMetrics {
+  const PillMetrics(double size)
+      : icon = 0.46 * size,
+        before = 0.29 * size,
+        gap = 0.14 * size,
+        after = 0.36 * size,
+        font = 2 * size / 7;
+
+  final double icon;
+  final double before;
+  final double gap;
+  final double after;
+  final double font;
+
+  /// All of the pill but its words.
+  double get around => before + icon + gap + after;
+}
+
+/// The widest the pill gets: the window, less the bubble's margin on each side.
+double pillMaxWidth(double screenWidth, {double margin = 20}) => max(0, screenWidth - 2 * margin);
+
+/// How much of a turn (the wiggle, hide mode's rock) a bubble [width] wide
+/// takes: all of it for the circle, less the wider it is, or its ends would
+/// swing too far.
+double turnShare(double size, double width) => width > size ? size / width : 1;
+
+/// The bubble's place is always the CIRCLE's: [x] from the window's right
+/// edge. The pill hangs on that circle: from its right edge to the left in the
+/// window's right half (true), from its left edge to the right in the left half.
+bool pillGrowsLeft(double x, double size, double screenWidth) => x + size / 2 <= screenWidth / 2;
+
+/// The bubble's right edge from the window's, for a circle at [x] and a
+/// bubble [width] wide.
+double bubbleRight(double x, {required double size, required double width, required double screenWidth}) =>
+    pillGrowsLeft(x, size, screenWidth) ? x : x + size - width;
+
+/// The other way, when a drag ends: the side is picked by the bubble's
+/// middle, and the circle sits at that end of it.
+double circleRight(double right, {required double size, required double width, required double screenWidth}) =>
+    right + width / 2 <= screenWidth / 2 ? right : right + width - size;
+
+/// Keeps a bubble inside the window as a whole: its right or bottom edge [at]
+/// from the window's, the bubble [length] long that way in a window of
+/// [screen], 8 points clear of what is kept free on each end ([near], the
+/// right or bottom one, and [far]).
+double clampBubble(double at, {required double length, required double screen, double near = 0, double far = 0}) {
+  final low = near + 8;
+  return at.clamp(low, max(low, screen - length - far - 8)).toDouble();
+}
+
+// ── The chat page, loaded ahead and kept (4.20.0) ────────────────────────
+//
+// The page is loaded out of sight once the bubble has been on screen for a
+// moment, the same web view is shown when the person taps, and it is kept
+// when the chat closes. It is shown again only while nothing it was made with
+// has changed.
+
+/// The bubble is on screen this long, with the app in front, before the page
+/// is loaded ahead (and the phone counts as having seen the bubble).
+const Duration chatWarmAfter = Duration(milliseconds: 1500);
+
+/// A kept page older than this is not shown again.
+const Duration chatPageMaxAge = Duration(minutes: 30);
+
+/// With the chat on screen, a page that did not load is tried again this often.
+const Duration chatRetryEvery = Duration(seconds: 3);
+
+/// A page that finished loading and has not said it is ready after this long
+/// did not load: an error page from the server never does, and the web view
+/// plugin versions this SDK allows do not all tell the server's status.
+const Duration chatReadyWait = Duration(seconds: 15);
+
+/// What the page is told when the chat is shown (true), or closed and kept
+/// (false). The same words in every SDK.
+String chatHostScript(bool open) =>
+    "window.__affiliateoChatOpen=$open;window.dispatchEvent(new Event('affiliateo-chat-host'))";
+
+/// Everything a page is made with, as one text: the same text, the same page.
+/// Beside it only the thread's key counts (which the page may hand over
+/// later) and its age. Opted out, the ids are left out, as in the page's
+/// address. [config] is the config's [ChatConfig.print].
+String chatPageKey({
+  required String apiBase,
+  required String appId,
+  required bool optedOut,
+  required String? userId,
+  required String? visitorId,
+  required String? deviceId,
+  required int signOuts,
+  required bool dark,
+  required String language,
+  required String? sendColor,
+  required String? placeholder,
+  required String config,
+}) =>
+    jsonEncode(<Object?>[
+      apiBase,
+      appId,
+      optedOut,
+      if (!optedOut) ...[userId, visitorId, deviceId],
+      signOuts,
+      dark,
+      language,
+      hexColor(sendColor),
+      placeholder,
+      config,
+    ]);
+
+/// The config as one text, without what changes while the owner changes
+/// nothing (who is online, and with it whether the bubble shows), whatever
+/// order its fields came in.
+String chatConfigPrint(Object? json) {
+  Object? sorted(Object? value) {
+    if (value is List) return value.map(sorted).toList();
+    if (value is! Map) return value;
+    final keys = value.keys.whereType<String>().toList()..sort();
+    return <Object?>[
+      for (final key in keys) <Object?>[key, sorted(value[key])],
+    ];
+  }
+
+  if (json is! Map) return '';
+  return jsonEncode(sorted(<Object?, Object?>{
+    for (final entry in json.entries)
+      if (entry.key != 'online' && entry.key != 'show_bubble') entry.key: entry.value,
+  }));
+}
+
+/// Whether a kept page may be shown: made with the same facts
+/// ([chatPageKey]) and the same thread key, not failed, and young enough.
+bool chatPageFits({
+  required String madeWith,
+  required String? madeToken,
+  required DateTime madeAt,
+  required bool failed,
+  required String facts,
+  required String? token,
+  required DateTime now,
+}) =>
+    !failed && madeWith == facts && madeToken == token && now.difference(madeAt) <= chatPageMaxAge;
+
+/// A server in trouble has not said the chat is off: a chat that is on stays
+/// on, and an open one stays open (4.20.0: the config is read behind it).
+bool configAnswerUnknown(int status) => status >= 500 || status == 429 || status == 408;
+
+/// Where the phone remembers that it was counted as seeing the bubble.
+String chatSeenKey(String appId) => 'affiliateo_chat_seen_$appId';
+
+/// The body of POST /api/live-chat/reach, sent once per install and app.
+/// [person] is the device id the chat page gets as `d=`.
+Map<String, String?> chatSeenBody({
+  required String appId,
+  required String person,
+  required String? visitorId,
+  required bool android,
+}) =>
+    <String, String?>{
+      'app': appId,
+      'step': 'seen',
+      'person': person,
+      'visitor_id': visitorId,
+      'platform': android ? 'android' : 'ios',
+    };
+
 final RegExp _hex6 = RegExp(r'^#[0-9a-f]{6}$', caseSensitive: false);
 
 double? _sizeIn(Object? value) {
@@ -235,6 +451,16 @@ ChatBubbleConfig readBubbleConfig(Object? raw) {
   final greeting = b['greeting_id'];
   final color = b['color'];
   final iconColor = b['icon_color'];
+  final label = bubbleLabelText(b['label']);
+  final versions = b['labels'];
+  final labels = <String, String>{};
+  if (versions is Map) {
+    for (final entry in versions.entries) {
+      final key = entry.key;
+      final text = bubbleLabelText(entry.value);
+      if (key is String && key.isNotEmpty && text.isNotEmpty) labels[_languageCode(key)] = text;
+    }
+  }
   return ChatBubbleConfig(
     corner: corner,
     size: size,
@@ -246,6 +472,8 @@ ChatBubbleConfig readBubbleConfig(Object? raw) {
     iconColor: iconColor is String && _hex6.hasMatch(iconColor) ? iconColor : ChatBubbleConfig.defaultIconColor,
     style: b['style'] == 'glass' ? AffiliateoChatBubbleStyle.glass : AffiliateoChatBubbleStyle.solid,
     wiggleSeconds: readWiggleSeconds(b['wiggle_seconds']),
+    label: label.isEmpty ? null : label,
+    labels: labels,
   );
 }
 
@@ -260,6 +488,7 @@ class ChatConfig {
     this.logoUrl,
     this.greeting,
     this.greetings = const <String, String>{},
+    this.print = '',
   });
 
   static const ChatConfig off = ChatConfig();
@@ -289,6 +518,10 @@ class ChatConfig {
   /// The greeting in the other languages the owner wrote one in, by
   /// two-letter language.
   final Map<String, String> greetings;
+
+  /// The whole answer as one text ([chatConfigPrint]), to tell whether a kept
+  /// chat page still says what the owner wrote (4.20.0).
+  final String print;
 }
 
 /// One short text of the config: trimmed, null when it is not text or empty.
@@ -331,6 +564,7 @@ ChatConfig readChatConfig(Object? json) {
     logoUrl: logo != null && RegExp(r'^https://', caseSensitive: false).hasMatch(logo) ? logo : null,
     greeting: _configText(json['greeting']),
     greetings: greetings,
+    print: chatConfigPrint(json),
   );
 }
 
@@ -393,6 +627,7 @@ class ChatLook {
     this.corner,
     this.size,
     this.wiggleSeconds,
+    this.label,
   });
 
   /// Colors as #rrggbb.
@@ -414,6 +649,10 @@ class ChatLook {
   /// dashboard's.
   final int? wiggleSeconds;
 
+  /// The words on the bubble (4.20.0, setChatBubbleLabel): '' for none; null,
+  /// the dashboard's.
+  final String? label;
+
   @override
   bool operator ==(Object other) =>
       other is ChatLook &&
@@ -424,10 +663,11 @@ class ChatLook {
       other.style == style &&
       other.corner == corner &&
       other.size == size &&
-      other.wiggleSeconds == wiggleSeconds;
+      other.wiggleSeconds == wiggleSeconds &&
+      other.label == label;
 
   @override
-  int get hashCode => Object.hash(color, iconColor, sendColor, placeholder, style, corner, size, wiggleSeconds);
+  int get hashCode => Object.hash(color, iconColor, sendColor, placeholder, style, corner, size, wiggleSeconds, label);
 }
 
 /// A color as code may write it ("#7C3AED", "7c3aed", "#fa0") as #rrggbb,
@@ -452,6 +692,7 @@ ChatBubbleConfig applyChatLook(ChatBubbleConfig bubble, ChatLook look) {
     size: size,
     sizePhone: size,
     wiggleSeconds: wiggleOverride(look.wiggleSeconds),
+    label: look.label == null ? null : bubbleLabelText(look.label),
   );
 }
 
@@ -486,6 +727,9 @@ bool bubbleShowsOn(ChatPageMode mode, List<String> rules, String? place) {
 
 /// The red number and the green dot for a circle of [size] points, scaled
 /// from the 56-point bubble's (the website's badgeMetrics; the same numbers).
+/// These are their OUTER shapes. Since 4.20.0 there is no white ring in the
+/// last [border] points: the bubble is cut out there and the app behind shows
+/// through, with the badge itself drawn smaller by [border] on each side.
 class BadgeMetrics {
   BadgeMetrics(double size)
       : pillHeight = (20 * size / 56).roundToDouble(),
@@ -524,6 +768,9 @@ String _base(String apiBase) => apiBase.replaceFirst(RegExp(r'/+$'), '');
 /// links=post: Flutter's web view never says whether a navigation was a tap,
 /// so the page names each link the person taps in a team message
 /// (affiliateo:chat-link) and the SDK opens only those (review S18).
+///
+/// warm=1 (4.20.0): loaded ahead, nobody sees the page until it is told so
+/// ([chatHostScript]); until then it marks nothing as read and counts nothing.
 String chatPageUrl({
   required String apiBase,
   required String appId,
@@ -536,6 +783,7 @@ String chatPageUrl({
   String? token,
   String? sendColor,
   String? placeholder,
+  bool warm = false,
 }) {
   final frag = <String>['p=${android ? 'android' : 'ios'}', 'close=1', 'sheet=1'];
   void add(String key, String? value) {
@@ -556,6 +804,7 @@ String chatPageUrl({
   final ph = placeholder?.replaceAll(RegExp(r'\s+'), ' ').trim();
   if (ph != null && ph.isNotEmpty) add('ph', ph.length > 60 ? ph.substring(0, 60) : ph);
   frag.add('links=post');
+  if (warm) frag.add('warm=1');
   return '${_base(apiBase)}/embed/chat/${Uri.encodeComponent(appId)}'
       '?lang=${Uri.encodeComponent(language)}#${frag.join('&')}';
 }
@@ -703,6 +952,11 @@ class ChatTokenMessage extends ChatHostMessage {
   final String token;
 }
 
+/// The page's own code runs (4.20.0): no spinner from now on.
+class ChatReadyMessage extends ChatHostMessage {
+  const ChatReadyMessage();
+}
+
 class ChatReadMessage extends ChatHostMessage {
   const ChatReadMessage();
 }
@@ -728,6 +982,8 @@ ChatHostMessage? parseHostMessage(String text) {
   }
   if (json is! Map) return null;
   switch (json['type']) {
+    case 'affiliateo:chat-ready':
+      return const ChatReadyMessage();
     case 'affiliateo:chat-token':
       final token = json['token'];
       return isChatToken(token) ? ChatTokenMessage(token as String) : null;
