@@ -620,7 +620,6 @@ class LiveChat extends ChangeNotifier with WidgetsBindingObserver {
       _observing = true;
       WidgetsBinding.instance.addObserver(this);
     }
-    final env = _env;
     unawaited(_refreshConfig(force: true));
     unawaited(_refreshUnread(force: true));
   }
