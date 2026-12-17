@@ -595,6 +595,10 @@ void main() {
       await openBubble(tester);
       expect(webs, [web]);
       expect(web.gone, isFalse);
+      // Closed with a key, the chat went to open its socket: the 15 seconds
+      // that gets run out here, not after the test.
+      await tester.pump(const Duration(seconds: 15));
+      await settle(tester);
     });
 
     openTest('out of sight it reads nothing and closes nothing; a frame is never heard', (tester) async {
